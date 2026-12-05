@@ -35,7 +35,7 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 APP_NAME = "ディスク台帳"
-APP_VERSION = "2026.11.28.2"
+APP_VERSION = "2026.12.05.1"
 VIEWER_URL = "https://tatata17.github.io/Disk-Daicho/"   # 書き出したCSVをブラウザで見るページ
 UPDATE_BASE_URL = "https://raw.githubusercontent.com/tatata17/Disk-Daicho/main/"
 UPDATE_INFO_FILE = "version.json"
@@ -510,11 +510,55 @@ def hidden_marks(conn, disk_ids):
                         "ORDER BY disk_id,path", list(disk_ids)).fetchall()
 
 
-def export_rows(conn, disk_id, disk_name, hide=True, stats=None):
+# 書き出しで選べる種類(「すべての種類」「フォルダのみ」を除いた、拡張子の集まり)
+EXPORT_CATEGORIES = [k for k, v in TYPE_FILTERS.items() if isinstance(v, list)]
+KNOWN_EXTS = {x for k in EXPORT_CATEGORIES for x in TYPE_FILTERS[k]}
+
+
+def parse_ext_list(text):
+    """「nfo, .URL　txt」のような入力を、拡張子の集合 {"nfo", "url", "txt"} にする"""
+    out = set()
+    for part in re.split(r"[\s,、，;；]+", text or ""):
+        part = part.strip().lstrip("*").lstrip(".").lower()
+        if part:
+            out.add(part)
+    return out
+
+
+def make_ext_filter(categories, others=False, extras=()):
+    """
+    書き出す種類の絞り込みを作る。(判定の関数, 説明の文) を返す。
+    categories は EXPORT_CATEGORIES の名前、others は「どの種類にも当てはまらないもの」も出すか、
+    extras は追加の拡張子。すべての種類+その他を選んだとき(=絞り込みなし)は、関数の代わりに None。
+    """
+    chosen = [c for c in EXPORT_CATEGORIES if c in set(categories)]
+    extras = {x for x in extras if x}
+    if len(chosen) == len(EXPORT_CATEGORIES) and others:
+        return None, "すべての種類"
+    allowed = {x for c in chosen for x in TYPE_FILTERS[c]} | extras
+
+    def allow(ext):
+        ext = (ext or "").lower()
+        return ext in allowed or (others and ext not in KNOWN_EXTS)
+
+    names = chosen + (["その他"] if others else [])
+    more = sorted(extras - {x for c in chosen for x in TYPE_FILTERS[c]})
+    if more:
+        names.append("追加(" + ", ".join(more) + ")")
+    return allow, "・".join(names)
+
+
+def export_rows(conn, disk_id, disk_name, hide=True, stats=None, allow=None):
     """
     CSVの1行ずつを返す。hide=True のときは、隠す設定のファイル・フォルダと、その中身をすべて除く。
     除いた分のサイズは、上のフォルダの合計からも引く(合計と中身が合わないと、何か隠していることが
     分かってしまうため)。stats を渡すと、除いた行数を stats["skipped"] に入れる。
+
+    allow(拡張子を受けて True/False を返す関数)を渡すと、種類を絞って書き出す:
+    ・当てはまるファイルと、それが入っているフォルダだけを出す(空になるフォルダは出さない)
+    ・フォルダのサイズは、書き出すファイルの合計にする
+    ・zip の中のファイルも同じように絞る。中に当てはまるファイルがある zip は、入れ物として出す
+    ・動画の番組情報(同名のcsvから読んだもの)は動画の行に入っているので、そのまま出る
     """
     hidden = set()
     if hide:
@@ -535,6 +579,39 @@ def export_rows(conn, disk_id, disk_name, hide=True, stats=None):
                 continue  # もっと上のフォルダごと隠している。二重に引かない
             for a in chain:
                 minus[a] = minus.get(a, 0) + (size or 0)
+    # 種類を絞るとき: 先に全体を1回読んで、出すフォルダ・その合計・入れ物として出す zip を決める
+    has, acc, shown_zip = set(), {}, set()
+    if allow is not None:
+        par, zips, inzip, gone1 = {}, {}, set(), set()
+        zip_ok = allow("zip")
+        for eid, pid, is_dir, size, ext in conn.execute(
+                "SELECT id,parent_id,is_dir,size,ext FROM entries WHERE disk_id=? ORDER BY id",
+                (disk_id,)):
+            if eid in hidden or pid in gone1:
+                gone1.add(eid)
+                continue
+            inner = pid in zips or pid in inzip
+            if is_dir:
+                par[eid] = pid
+                if inner:
+                    inzip.add(eid)
+                continue
+            if ext == "zip" and not inner:
+                par[eid] = pid
+                zips[eid] = size or 0
+            if not allow(ext):
+                continue
+            add, x = size or 0, pid
+            while x:   # 上のフォルダへ「中身あり」と合計を伝える
+                if x in zips:
+                    if zip_ok or x in shown_zip:
+                        break            # zip 自体はもう数えてある
+                    shown_zip.add(x)     # 種類には当てはまらないが、中に当てはまるものがある。入れ物として出す
+                    add = zips[x]        # ここから上は、zip そのものの大きさを足す
+                else:
+                    has.add(x)
+                    acc[x] = acc.get(x, 0) + add
+                x = par.get(x, 0)
     paths = {0: ""}
     gone = set()   # 隠したフォルダ(その中身も除く)
     skipped = 0
@@ -545,11 +622,15 @@ def export_rows(conn, disk_id, disk_name, hide=True, stats=None):
             gone.add(eid)   # フォルダも zip も、中身ごと除く
             skipped += 1
             continue
+        if allow is not None:
+            if (eid not in has) if is_dir else not (allow(ext) or eid in shown_zip):
+                skipped += 1
+                continue
         base = paths.get(pid, "")
         path = f"{base}\\{name}" if base else name
         if is_dir:
             paths[eid] = path
-            size = max(0, (size or 0) - minus.get(eid, 0))
+            size = acc.get(eid, 0) if allow is not None else max(0, (size or 0) - minus.get(eid, 0))
         elif ext == "zip":
             paths[eid] = path   # zip の中身は「…\\○○.zip\\中のパス」として出す
         yield [disk_name, path, "フォルダ" if is_dir else "ファイル", ext, size, fmt_size(size),
@@ -1172,6 +1253,86 @@ class Tooltip:
             self._tip = None
 
 
+class ExportTypeDialog(tk.Toplevel):
+    """CSVに書き出す種類を選ぶ画面。閉じたあと result に (すべてのディスクか, 種類のリスト, その他も出すか, 追加の拡張子) が入る。
+    キャンセルなら result は None"""
+
+    def __init__(self, parent, has_current, current_name, categories, others, extras):
+        super().__init__(parent)
+        self.title("種類を選んでCSVに書き出す")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.result = None
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(body, text="書き出すディスク", font=("", 10, "bold")).pack(anchor="w")
+        self.var_all = tk.BooleanVar(value=not has_current)
+        rb = ttk.Radiobutton(body, text=f"選択中のディスク ({current_name})" if has_current
+                             else "選択中のディスク", variable=self.var_all, value=False)
+        rb.pack(anchor="w", padx=(10, 0))
+        if not has_current:
+            rb.configure(state="disabled")
+        ttk.Radiobutton(body, text="すべてのディスク", variable=self.var_all,
+                        value=True).pack(anchor="w", padx=(10, 0))
+
+        ttk.Label(body, text="書き出す種類", font=("", 10, "bold")).pack(anchor="w", pady=(12, 0))
+        self.vars = {}
+        chosen = set(categories)
+        for name in EXPORT_CATEGORIES:
+            exts = TYPE_FILTERS[name]
+            v = self.vars[name] = tk.BooleanVar(value=name in chosen)
+            ttk.Checkbutton(body, text=f"{name}  ({', '.join(exts[:6])}{' …' if len(exts) > 6 else ''})",
+                            variable=v).pack(anchor="w", padx=(10, 0))
+        self.var_others = tk.BooleanVar(value=bool(others))
+        ttk.Checkbutton(body, text="その他  (上のどれにも当てはまらないもの)",
+                        variable=self.var_others).pack(anchor="w", padx=(10, 0))
+        row = ttk.Frame(body)
+        row.pack(fill="x", padx=(10, 0), pady=(6, 0))
+        ttk.Label(row, text="拡張子を追加").pack(side="left")
+        self.var_extra = tk.StringVar(value=extras or "")
+        ttk.Entry(row, textvariable=self.var_extra, width=28).pack(side="left", padx=6)
+        ttk.Label(row, text="例: nfo, url", foreground="#777").pack(side="left")
+        row = ttk.Frame(body)
+        row.pack(fill="x", padx=(10, 0), pady=(6, 0))
+        ttk.Button(row, text="すべて選ぶ", command=lambda: self._set_all(True)).pack(side="left")
+        ttk.Button(row, text="すべて外す", command=lambda: self._set_all(False)).pack(side="left", padx=4)
+
+        ttk.Label(body, foreground="#555", justify="left", wraplength=430, text=(
+            "選んだ種類のファイルと、それが入っているフォルダだけを書き出します。"
+            "フォルダの合計サイズは、書き出すファイルの合計になります。\n"
+            "動画の番組情報(動画と同名のcsvから読んだもの)は、動画と一緒に、今までどおり出ます。\n"
+            "zip の中のファイルも同じように絞ります。")).pack(anchor="w", pady=(12, 0))
+        self.var_msg = tk.StringVar()
+        ttk.Label(body, textvariable=self.var_msg, foreground=WARN_FG).pack(anchor="w", pady=(6, 0))
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Button(row, text="キャンセル", command=self.destroy).pack(side="right")
+        self.btn_ok = ttk.Button(row, text="書き出す…", command=self.accept)
+        self.btn_ok.pack(side="right", padx=6)
+        self.bind("<Return>", lambda e: self.accept())
+        self.bind("<Escape>", lambda e: self.destroy())
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.btn_ok.focus_set()
+
+    def _set_all(self, value):
+        for v in self.vars.values():
+            v.set(value)
+        self.var_others.set(value)
+
+    def accept(self):
+        cats = [name for name in EXPORT_CATEGORIES if self.vars[name].get()]
+        extras = self.var_extra.get().strip()
+        if not cats and not self.var_others.get() and not parse_ext_list(extras):
+            self.var_msg.set("種類を1つ以上選んでください。")
+            return
+        self.result = (bool(self.var_all.get()), cats, bool(self.var_others.get()), extras)
+        self.destroy()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -1493,6 +1654,7 @@ class App(tk.Tk):
         m = tk.Menu(mb, tearoff=0)
         m.add_command(label="選択中のディスクをCSVに書き出す", command=lambda: self.export_csv(False))
         m.add_command(label="すべてのディスクをCSVに書き出す", command=lambda: self.export_csv(True))
+        m.add_command(label="種類を選んでCSVに書き出す…", command=self.export_by_type)
         m.add_command(label="ビューアのサイトを開く (書き出したCSVをブラウザで見る)",
                       command=self.open_viewer)
         m.add_command(label="CSVで隠す設定の一覧…", command=self.show_hidden_list)
@@ -2402,7 +2564,32 @@ class App(tk.Tk):
             self._select_row(eid, True)
 
     # ---------------- 書き出し
-    def export_csv(self, all_disks):
+    def export_by_type(self):
+        """書き出すファイルの種類(拡張子)を選んでから、CSVに書き出す"""
+        if not self.disk_ids:
+            messagebox.showinfo(APP_NAME, "書き出せるディスクがありません。")
+            return
+        try:
+            cats = json.loads(self.get_setting("export_types", "") or "null")
+        except ValueError:
+            cats = None
+        dlg = ExportTypeDialog(
+            self, has_current=self.cur_disk is not None,
+            current_name=self.disk_row(self.cur_disk)[0] if self.cur_disk is not None else "",
+            categories=cats if isinstance(cats, list) else EXPORT_CATEGORIES,
+            others=self.get_setting("export_other", "1") != "0",
+            extras=self.get_setting("export_extra", ""))
+        self.wait_window(dlg)
+        if not dlg.result:
+            return
+        all_disks, cats, others, extras = dlg.result
+        self.set_setting("export_types", json.dumps(cats, ensure_ascii=False))
+        self.set_setting("export_other", "1" if others else "0")
+        self.set_setting("export_extra", extras)
+        allow, label = make_ext_filter(cats, others, parse_ext_list(extras))
+        self.export_csv(all_disks, allow, label)
+
+    def export_csv(self, all_disks, allow=None, type_label=""):
         if all_disks:
             targets = list(self.disk_ids)
             default = "ディスク台帳_すべて.csv"
@@ -2432,6 +2619,8 @@ class App(tk.Tk):
             hide = ans
             if not hide:
                 default = default[:-4] + "_全部.csv"
+        if allow is not None:
+            default = default[:-4] + "_種類指定.csv"
         for ch in '\\/:*?"<>|':
             default = default.replace(ch, "_")
         fn = filedialog.asksaveasfilename(defaultextension=".csv", initialfile=default,
@@ -2447,10 +2636,12 @@ class App(tk.Tk):
                 w.writerow(CSV_HEADER)
                 n = 0
                 for d in targets:
-                    for row in export_rows(self.conn, d, self.disk_row(d)[0], hide, stats):
+                    for row in export_rows(self.conn, d, self.disk_row(d)[0], hide, stats, allow):
                         w.writerow(row)
                         n += 1
             text = f"{n:,} 行を書き出しました: {fn}"
+            if allow is not None:
+                text += f"  (種類: {type_label} だけ)"
             if hide:
                 text += f"  (隠す設定により {stats.get('skipped', 0):,} 行を除きました)"
             elif marks:

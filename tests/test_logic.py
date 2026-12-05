@@ -467,11 +467,93 @@ def test_zip_states():
     check("上限そのものは 20,000 件のまま", app.ZIP_MAX_ENTRIES, 20000)
 
 
+def test_export_by_type():
+    check("拡張子の入力を読む", app.parse_ext_list("nfo, .URL　*.txt;; "), {"nfo", "url", "txt"})
+    allow, label = app.make_ext_filter(app.EXPORT_CATEGORIES, True)
+    check("全部選べば絞り込みなし", (allow, label), (None, "すべての種類"))
+    allow, label = app.make_ext_filter(["音声", "動画"], False, {"nfo", "mkv"})
+    check("説明の文(並びは画面の順、追加は種類に無いものだけ)", label, "動画・音声・追加(nfo)")
+    check("判定", [allow(x) for x in ("mkv", "MP3", "nfo", "txt", "", "xyz")],
+          [True, True, True, False, False, False])
+    allow, _ = app.make_ext_filter([], True)
+    check("「その他」は、どの種類にも無い拡張子と拡張子なし", [allow(x) for x in ("xyz", "", "mkv", "txt")],
+          [True, True, False, False])
+
+    root = os.path.join(WORK, "diskT")
+    write(os.path.join(root, "録画", "番組A.mkv"), b"v" * 1000)
+    sidecar(os.path.join(root, "録画", "番組A.csv"), "番組A")
+    write(os.path.join(root, "録画", "メモ.txt"), b"t" * 10)
+    write(os.path.join(root, "録画", "深い", "b.mp4"), b"v" * 300)
+    write(os.path.join(root, "書類", "a.pdf"), b"p" * 50)
+    write(os.path.join(root, "書類", "一覧.csv"), b"x,y\n")          # 動画に紐づかない、ただのcsv
+    write(os.path.join(root, "空っぽ", "readme"), b"r" * 5)           # 拡張子なし
+    write(os.path.join(root, "曲.flac"), b"a" * 70)
+    make_zip(os.path.join(root, "まとめ.zip"), [("中の動画.mkv", b"z" * 400), ("docs/説明.txt", b"d" * 20)])
+    make_zip(os.path.join(root, "書類だけ.zip"), [("x.txt", b"d")])
+    did = scan(root, "T")[1]
+    conn = app.connect()
+    zip_size = os.path.getsize(os.path.join(root, "まとめ.zip"))
+
+    def export(cats, others=False, extras=(), hide=True):
+        allow, _ = app.make_ext_filter(cats, others, set(extras))
+        stats = {}
+        rows = list(app.export_rows(conn, did, "T", hide, stats, allow))
+        return {r[1]: r for r in rows}, stats["skipped"]
+
+    full, _ = export(app.EXPORT_CATEGORIES, True)
+    got, skipped = export(["動画"])
+    check("動画だけ: 動画と、それが入っているフォルダ・zip だけ出る", sorted(got),
+          sorted(["録画", "録画\\番組A.mkv", "録画\\深い", "録画\\深い\\b.mp4",
+                  "まとめ.zip", "まとめ.zip\\中の動画.mkv"]))
+    check("除いた行数", skipped, len(full) - 6)
+    check("番組情報は動画の行にそのまま残る", got["録画\\番組A.mkv"][7:11],
+          ["番組A", "2026/11/01", "19:00:00", "テスト放送"])
+    check("フォルダの合計は、書き出すファイルの合計", (got["録画"][4], got["録画\\深い"][4]), (1300, 300))
+    check("入れ物として出すzipは、zipそのものの大きさ", got["まとめ.zip"][4], zip_size)
+    check("絞り込みなしなら、今までどおり全部(フォルダの合計も元のまま)",
+          (len(full), full["録画"][4] > 1310, "書類\\一覧.csv" in full, "空っぽ" in full), (len(full), True, True, True))
+    check("絞り込みなしは、引数を渡さないときと同じ結果",
+          [r[:5] for r in full.values()], [r[:5] for r in app.export_rows(conn, did, "T", True)])
+
+    got, _ = export(["文書"])
+    check("文書だけ: 動画に紐づかないcsvは文書として出る。動画に紐づくcsvは行として無い(動画の番組情報になっている)",
+          sorted(got), sorted(["録画", "録画\\メモ.txt", "書類", "書類\\a.pdf", "書類\\一覧.csv",
+                               "まとめ.zip", "まとめ.zip\\docs", "まとめ.zip\\docs\\説明.txt",
+                               "書類だけ.zip", "書類だけ.zip\\x.txt"]))
+    check("zipの中のフォルダの合計も、書き出す分だけ", got["まとめ.zip\\docs"][4], 20)
+    got, _ = export(["圧縮"])
+    check("圧縮だけ: zip自体だけ(中身は当てはまらないので出ない)", sorted(got), sorted(["まとめ.zip", "書類だけ.zip"]))
+    got, _ = export(["圧縮", "動画"])
+    check("圧縮と動画: zipは1回だけ数える", "まとめ.zip\\中の動画.mkv" in got and len([p for p in got if p == "まとめ.zip"]) == 1, True)
+    got, _ = export([], others=True)
+    check("その他だけ: 拡張子なしのファイル", sorted(got), sorted(["空っぽ", "空っぽ\\readme"]))
+    got, _ = export([], extras={"flac", "pdf"})
+    check("追加の拡張子だけ", sorted(got), sorted(["書類", "書類\\a.pdf", "曲.flac"]))
+    got, _ = export(["字幕・台本"])
+    check("当てはまるものが無ければ0行", got, {})
+
+    # 「CSVで隠す」と一緒に使う
+    eid = conn.execute("SELECT id FROM entries WHERE disk_id=? AND name='深い'", (did,)).fetchone()[0]
+    with conn:
+        conn.execute("INSERT INTO hidden(disk_id,path,entry_id) VALUES(?,?,?)", (did, "録画\\深い", eid))
+    got, _ = export(["動画"])
+    check("隠す設定と併用: 隠したフォルダは出ず、合計にも入らない",
+          ("録画\\深い" in got, "録画\\深い\\b.mp4" in got, got["録画"][4]), (False, False, 1000))
+    got, _ = export(["動画"], hide=False)
+    check("「全部書き出す」を選べば、隠したものも種類で絞って出る", got["録画"][4], 1300)
+
+    # フォルダのみの記録では、ファイルが無いので何も出ない
+    fo = scan(root, "Tf", folders_only=True)[1]
+    allow, _ = app.make_ext_filter(["動画"])
+    check("フォルダのみの記録を種類で絞ると0行", list(app.export_rows(conn, fo, "Tf", True, None, allow)), [])
+    conn.close()
+
+
 def main():
     try:
         for fn in (test_settings, test_summary, test_info_csv_inherit, test_connected_records, test_diff,
                    test_same_name_labels, test_name_clash_message, test_hidden_export, test_zip_contents,
-                   test_zip_states):
+                   test_zip_states, test_export_by_type):
             fn()
             print(f"OK  {fn.__name__}")
     finally:
