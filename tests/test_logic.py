@@ -554,11 +554,85 @@ def test_export_by_type():
     conn.close()
 
 
+EVENT_225 = """<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>
+<Provider Name='Microsoft-Windows-Kernel-PnP' Guid='{9c205a39-1250-487d-abd7-e831c6290539}'/><EventID>225</EventID>
+<Level>3</Level><TimeCreated SystemTime='2026-12-06T17:40:00.0000000Z'/><Channel>System</Channel></System>
+<EventData><Data Name='ProcessId'>%d</Data><Data Name='DeviceInstanceLength'>46</Data>
+<Data Name='DeviceInstance'>USB\\VID_1234&amp;PID_5678\\0123456789AB</Data><Data Name='ProcessNameLength'>58</Data>
+<Data Name='ProcessName'>%s</Data></EventData></Event>"""
+
+
+def test_eject():
+    check("ドライブ文字", [app.drive_letter_of(x) for x in ("e:\\", "G:\\Rec\\Anime", "/mnt/x", "", "\\\\srv\\share")],
+          ["E", "G", "", "", ""])
+    check("取り出しの命令は、指定したドライブだけを対象にする", "ParseName('G:')" in app.eject_script("G") and "Eject" in app.eject_script("G"), True)
+
+    one = EVENT_225 % (1234, "\\Device\\HarddiskVolume3\\Program Files\\Player\\player.exe")
+    two = one + EVENT_225 % (4, "System") + one
+    check("止めたソフトを読み取る", app.parse_removal_events(one),
+          [("\\Device\\HarddiskVolume3\\Program Files\\Player\\player.exe", 1234)])
+    check("複数あれば全部、同じものは1つに", [(app.ntpath.basename(n), p) for n, p in app.parse_removal_events(two)],
+          [("player.exe", 1234), ("System", 4)])
+    check("記録が無ければ空", app.parse_removal_events(""), [])
+    check("別の種類の記録は無視する", app.parse_removal_events(one.replace("Kernel-PnP", "Disk")), [])
+    unnamed = one.replace(" Name='ProcessId'", "").replace(" Name='ProcessName'", "")
+    check("項目名が無い形でも、実行ファイルと番号を拾う", [(app.ntpath.basename(n), p) for n, p in app.parse_removal_events(unnamed)],
+          [("player.exe", 1234)])
+
+    check("ふつうのソフトの説明", app.describe_blocker("\\Device\\HarddiskVolume3\\x\\player.exe", 1234).split("\n")[0],
+          "player.exe  (プロセス番号 1234)")
+    check("エクスプローラーは、ウィンドウを閉じる案内", "エクスプローラー" in app.describe_blocker("C:\\Windows\\explorer.exe", 50), True)
+    check("Windows自身は、待つ案内", "Windows 自身" in app.describe_blocker("System", 4), True)
+    check("このソフト自身", "ディスク台帳" in app.describe_blocker("C:\\Py\\pythonw.exe", 77, own_pid=77), True)
+
+    def fake(present_after, events="", out="DONE", fail=False):
+        """取り出しのまねをする。present_after: 取り出しのあとドライブが見えるか"""
+        state = {"now": 1000.0, "ran": [], "ejected": False}
+
+        def run(script):
+            state["ran"].append(script)
+            if fail:
+                raise OSError("no powershell")
+            if "InvokeVerb" in script:
+                state["ejected"] = True
+                return out
+            return events
+
+        def exists(path):
+            return present_after if state["ejected"] else True
+
+        def sleep(sec):
+            state["now"] += sec
+
+        return state, dict(run=run, exists=exists, sleep=sleep, clock=lambda: state["now"])
+
+    st, kw = fake(present_after=False)
+    check("取り出せた", app.eject_drive("G:\\", **kw), {"ok": True})
+    check("取り出せたときは、記録を調べに行かない", len(st["ran"]), 1)
+    st, kw = fake(present_after=True, events=one)
+    r = app.eject_drive("G:\\Rec\\Anime", **kw)
+    check("取り出せず、止めたソフトが分かる", (r["ok"], [(app.ntpath.basename(n), p) for n, p in r["blockers"]]),
+          (False, [("player.exe", 1234)]))
+    check("フォルダで記録したものも、ドライブごと取り出す", "ParseName('G:')" in st["ran"][0], True)
+    check("決めた時間だけ待ってから調べる", st["now"] - 1000.0 >= app.EJECT_WAIT_SEC, True)
+    st, kw = fake(present_after=True)
+    check("取り出せず、ソフトは分からない", app.eject_drive("G:\\", **kw), {"ok": False, "blockers": []})
+    st, kw = fake(present_after=True, fail=True)
+    r = app.eject_drive("G:\\", **kw)
+    check("PowerShellを動かせないとき", (r["ok"], "実行できませんでした" in r["error"]), (False, True))
+    st, kw = fake(present_after=True, out="ERROR アクセスが拒否されました")
+    check("取り出しでエラー", app.eject_drive("G:\\", **kw)["error"], "取り出しを実行できませんでした。アクセスが拒否されました")
+    check("ドライブ文字が無いパスは何もしない", app.eject_drive("/mnt/x", **fake(True)[1])["ok"], False)
+    src = open(str(ROOT / "disk_daicho.pyw"), encoding="utf-8").read()
+    check("ほかのソフトを終了させる命令は入れていない",
+          [w for w in ("taskkill", "Stop-Process", "TerminateProcess", ".kill(", ".terminate(") if w in src], [])
+
+
 def main():
     try:
         for fn in (test_settings, test_summary, test_info_csv_inherit, test_connected_records, test_diff,
                    test_same_name_labels, test_name_clash_message, test_hidden_export, test_zip_contents,
-                   test_zip_states, test_export_by_type):
+                   test_zip_states, test_export_by_type, test_eject):
             fn()
             print(f"OK  {fn.__name__}")
     finally:

@@ -35,7 +35,7 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 APP_NAME = "ディスク台帳"
-APP_VERSION = "2026.12.07.1"
+APP_VERSION = "2026.12.07.2"
 VIEWER_URL = "https://tatata17.github.io/Disk-Daicho/"   # 書き出したCSVをブラウザで見るページ
 UPDATE_BASE_URL = "https://raw.githubusercontent.com/tatata17/Disk-Daicho/main/"
 UPDATE_INFO_FILE = "version.json"
@@ -640,6 +640,124 @@ def export_rows(conn, disk_id, disk_name, hide=True, stats=None, allow=None):
         stats["skipped"] = stats.get("skipped", 0) + skipped
 
 
+# ---------------------------------------------------------------- 安全な取り出し(Windows)
+# エクスプローラーの「取り出し」と同じ操作を頼み、取り出せなかったときは、Windows が残す記録
+# (システムのイベントログ、Kernel-PnP の ID 225「…が取り外しを停止しました」)から、止めたソフトを調べる。
+# ここでは調べて知らせるだけで、ほかのソフトを終了させることはしない。
+EJECT_WAIT_SEC = 8   # 取り出しを頼んでから、ドライブが消えるのを待つ長さ
+
+
+def eject_supported():
+    return IS_WIN
+
+
+def drive_letter_of(path):
+    """パスのドライブ文字(「E」など)。ドライブ文字が無ければ空文字"""
+    drive = ntpath.splitdrive(path or "")[0]
+    return drive[0].upper() if len(drive) == 2 and drive[1] == ":" and drive[0].isalpha() else ""
+
+
+def run_powershell(script, timeout=40):
+    """PowerShell を、窓を出さずに実行して、出力(文字列)を返す。実行できなければ例外"""
+    full = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", full],
+        capture_output=True, timeout=timeout, creationflags=0x08000000)  # CREATE_NO_WINDOW
+    return out.stdout.decode("utf-8", "replace")
+
+
+def eject_script(letter):
+    """エクスプローラーの「取り出し」を実行する PowerShell。取り出しは少し遅れて行われるので、終わるまで少し待つ"""
+    return ("try { $d=(New-Object -ComObject Shell.Application).NameSpace(17).ParseName('%s:'); "
+            "if ($null -eq $d) { 'NODRIVE' } else { $d.InvokeVerb('Eject'); Start-Sleep -Seconds 4; 'DONE' } } "
+            "catch { 'ERROR ' + $_.Exception.Message }" % letter)
+
+
+def removal_events_script(seconds):
+    """直近 seconds 秒の「取り外しを止めた」記録を、XMLで出す PowerShell(無ければ何も出さない)"""
+    return ("try { Get-WinEvent -FilterHashtable @{LogName='System'; Id=225; "
+            "StartTime=(Get-Date).AddSeconds(-%d)} -MaxEvents 10 -ErrorAction Stop | "
+            "ForEach-Object { $_.ToXml() } } catch { }" % int(seconds))
+
+
+def parse_removal_events(xml_text):
+    """
+    「取り外しを止めた」記録(XML)から、止めたソフトを取り出す: [(実行ファイルのパスまたは名前, プロセス番号)]。
+    同じものは1つにまとめる。Kernel-PnP の記録でないもの、ソフトが読み取れないものは無視する。
+    """
+    out = []
+    for ev in re.findall(r"<Event[ >].*?</Event>", xml_text or "", re.S):
+        if "Kernel-PnP" not in ev:
+            continue
+        data = re.findall(r"<Data(?:\s+Name=['\"]([^'\"]*)['\"])?\s*>(.*?)</Data>", ev, re.S)
+        name, pid = "", None
+        for key, value in data:
+            value = (value.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                     .replace("&quot;", '"').replace("&apos;", "'").strip())
+            key = (key or "").lower()
+            if key == "processname" or (not name and not key and value.lower().endswith(".exe")):
+                name = value
+            elif key == "processid" or (pid is None and not key and value.isdigit()):
+                pid = int(value) if value.isdigit() else None
+        if not name:
+            for _key, value in data:
+                if value.strip().lower().endswith(".exe"):
+                    name = value.strip()
+        if name and (name, pid) not in out:
+            out.append((name, pid))
+    return out
+
+
+def describe_blocker(name, pid, own_pid=None):
+    """止めているソフトを、人に分かる1行にする"""
+    base = ntpath.basename(name) or name
+    low = base.lower()
+    text = f"{base}" + (f"  (プロセス番号 {pid})" if pid is not None else "")
+    if own_pid is not None and pid == own_pid:
+        return text + "\n　→ このソフト(ディスク台帳)自身です。少し待ってから、もう一度お試しください。"
+    if low == "explorer.exe":
+        return text + "\n　→ エクスプローラーです。このディスクのフォルダを開いているウィンドウを閉じてください。"
+    if low in ("system", "ntoskrnl.exe") or pid == 4:
+        return text + ("\n　→ Windows 自身です。書き込みの途中、検索用の索引づくり、ウイルス対策の検査などが"
+                       "考えられます。少し待ってから、もう一度お試しください。")
+    return text + "\n　→ このソフトで、このディスクのファイルを開いていないか確かめて、閉じてください。"
+
+
+def eject_drive(root, run=run_powershell, exists=os.path.isdir, sleep=time.sleep, clock=time.time):
+    """
+    ドライブを取り出す。結果を辞書で返す:
+      {"ok": True}                                  取り出せた(ドライブが見えなくなった)
+      {"ok": False, "blockers": [(名前, 番号)…]}     取り出せなかった。止めたソフト(分からなければ空)
+      {"ok": False, "error": "…"}                   取り出しを実行できなかった
+    ディスクには何も書き込まない。ほかのソフトを終了させることもしない。
+    """
+    letter = drive_letter_of(root)
+    if not letter:
+        return {"ok": False, "error": "ドライブ文字が分かりません。"}
+    drive_root = letter + ":\\"
+    start = clock()
+    try:
+        out = run(eject_script(letter)).strip()
+    except Exception as ex:  # noqa: BLE001
+        return {"ok": False, "error": f"取り出しを実行できませんでした。({type(ex).__name__}: {ex})"}
+    if out.startswith("NODRIVE"):
+        return {"ok": not exists(drive_root), "error": "そのドライブが見つかりません。"}
+    if out.startswith("ERROR"):
+        return {"ok": False, "error": "取り出しを実行できませんでした。" + out[5:].strip()}
+    deadline = clock() + EJECT_WAIT_SEC
+    while exists(drive_root):
+        if clock() >= deadline:
+            break
+        sleep(0.5)
+    if not exists(drive_root):
+        return {"ok": True}
+    try:
+        blockers = parse_removal_events(run(removal_events_script(clock() - start + 5)))
+    except Exception:  # noqa: BLE001
+        blockers = []
+    return {"ok": False, "blockers": blockers}
+
+
 # ---------------------------------------------------------------- zip の中身
 def _zip_time(date_time):
     try:
@@ -1181,6 +1299,9 @@ TOOLTIP_TEXTS = {
                        "もう一度押すと元に戻します。このソフトの画面では、今までどおり見えます。",
     "前へ": "前の 1000 件を表示します。",
     "次へ": "次の 1000 件を表示します(一覧は 1000 件ずつ表示します)。",
+    "取り出す": "このディスクを、安全に取り外せる状態にします(エクスプローラーの「取り出し」と同じ)。"
+                "ほかのソフトが使っていて取り出せないときは、どのソフトかをお知らせします。"
+                "ほかのソフトを勝手に終了させることはありません。",
     "今の内容で更新": "このディスクを、今の中身で記録し直します。"
                       "名前・記録範囲・階層・csvの読み取りは、前回の記録と同じにします。終わると、前回との差を表示します。",
 }
@@ -1870,6 +1991,7 @@ class App(tk.Tk):
         for w in self.banner_box.winfo_children():
             w.destroy()
         self.banner_buttons = []
+        self.eject_buttons = []
         try:
             found = connected_records(self.conn, self.drives)
         except (sqlite3.Error, OSError):
@@ -1887,9 +2009,82 @@ class App(tk.Tk):
             if self.scanning:
                 btn.configure(state="disabled")
             self.banner_buttons.append(btn)
+            if eject_supported() and drive_letter_of(path):
+                eb = ttk.Button(row, text="取り出す", command=lambda n=name, p=path: self.eject_disk(n, p))
+                eb.pack(side="right", padx=(0, 4))
+                Tooltip(eb, TOOLTIP_TEXTS["取り出す"])
+                if self.scanning or getattr(self, "_ejecting", False):
+                    eb.configure(state="disabled")
+                self.eject_buttons.append(eb)
             tk.Label(row, bg=BANNER_BG, fg="#0F3D33", anchor="w",
                      text=f"「{name}」が接続されています ({path})  ―  前回の記録 {fmt_time(rec_at)}"
                      ).pack(side="left", fill="x", expand=True)
+
+    # ---------------- 安全な取り出し
+    def eject_disk(self, name, path):
+        """バナーの「取り出す」。別スレッドで取り出しを頼み、だめなら止めているソフトを知らせる"""
+        if self.scanning or getattr(self, "_ejecting", False):
+            return
+        letter = drive_letter_of(path)
+        drive = letter + ":"
+        # このソフト自身がそのドライブを使っていると取り出せないので、先に確かめる
+        if drive_letter_of(os.path.abspath(db_path())) == letter:
+            messagebox.showinfo(
+                APP_NAME, f"記録データ(disk_daicho.db)が {drive} にあるため、このソフトから取り出せません。\n\n"
+                "このソフトを閉じてから、Windows の「ハードウェアを安全に取り外す」で取り出してください。",
+                parent=self)
+            return
+        try:
+            if drive_letter_of(os.getcwd()) == letter:
+                # フォルダを選ぶ画面を使うと、作業フォルダがそのドライブに移っていることがある。離れておく
+                os.chdir(app_dir() if drive_letter_of(app_dir()) != letter else os.path.expanduser("~"))
+        except OSError:
+            pass
+        self._ejecting = True
+        for b in self.banner_buttons + self.eject_buttons:
+            b.configure(state="disabled")
+        self.btn_rec.configure(state="disabled")
+        self.var_status.set(f"「{name}」({drive}) を取り出しています… (10秒ほどかかることがあります)")
+        result = queue.Queue()
+        threading.Thread(target=lambda: result.put(eject_drive(path)), daemon=True).start()
+
+        def poll():
+            try:
+                res = result.get_nowait()
+            except queue.Empty:
+                self.after(300, poll)
+                return
+            self._ejecting = False
+            if not self.scanning:
+                self.btn_rec.configure(state="normal")
+            self.reload_drives()   # バナーとドライブの一覧を今の状態に合わせる
+            if res.get("ok"):
+                self.var_status.set(f"「{name}」({drive}) を取り出しました。取り外せます。")
+                messagebox.showinfo(APP_NAME, f"「{name}」({drive}) を取り出しました。\n取り外して大丈夫です。",
+                                    parent=self)
+                return
+            self.var_status.set(f"「{name}」({drive}) を取り出せませんでした。")
+            if res.get("error"):
+                messagebox.showwarning(APP_NAME, f"「{name}」({drive}) を取り出せませんでした。\n\n"
+                                       f"{res['error']}\n\nディスクは取り外さないでください。", parent=self)
+                return
+            blockers = res.get("blockers") or []
+            if blockers:
+                lines = "\n\n".join("・" + describe_blocker(n, p, os.getpid()) for n, p in blockers)
+                messagebox.showwarning(
+                    APP_NAME, f"「{name}」({drive}) を取り出せませんでした。\n次のソフトが使っています。\n\n"
+                    f"{lines}\n\n閉じたあと、もう一度「取り出す」を押してください。\n"
+                    "それまで、ディスクは取り外さないでください。", parent=self)
+            else:
+                messagebox.showwarning(
+                    APP_NAME, f"「{name}」({drive}) を取り出せませんでした。\n"
+                    "使っているソフトは、分かりませんでした。\n\n"
+                    "・このディスクのファイルやフォルダを開いているソフト(プレーヤー、エクスプローラーなど)を閉じる\n"
+                    "・コピーや書き込みが終わるまで待つ\n"
+                    "のあと、もう一度「取り出す」を押してください。\n"
+                    "それまで、ディスクは取り外さないでください。", parent=self)
+
+        self.after(300, poll)
 
     def quick_update(self, disk_id, path):
         """バナーのボタン: 名前・記録範囲・階層・csv読み取りを前回の記録から引き継いで、すぐ記録し直す"""
@@ -1919,7 +2114,7 @@ class App(tk.Tk):
         self._scan_name = name
         self.btn_rec.configure(state="disabled")
         self.btn_stop.configure(state="normal")
-        for b in self.banner_buttons:
+        for b in self.banner_buttons + getattr(self, "eject_buttons", []):
             b.configure(state="disabled")
         self.var_status.set(f"「{name}」の記録を開始します…")
         threading.Thread(target=scan_disk, daemon=True, args=(
