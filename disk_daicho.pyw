@@ -35,7 +35,7 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 APP_NAME = "ディスク台帳"
-APP_VERSION = "2026.12.05.1"
+APP_VERSION = "2026.12.07.1"
 VIEWER_URL = "https://tatata17.github.io/Disk-Daicho/"   # 書き出したCSVをブラウザで見るページ
 UPDATE_BASE_URL = "https://raw.githubusercontent.com/tatata17/Disk-Daicho/main/"
 UPDATE_INFO_FILE = "version.json"
@@ -246,13 +246,15 @@ def disk_labels(rows):
 
 def name_clash_message(name, existing, current, others=0):
     """
-    シリアル番号が一致しないのに、名前だけが既存の記録と同じときの確認文。
+    同じ記録ではないのに、名前だけが既存の記録と同じときの確認文(どうするかは、ボタンで選んでもらう)。
     existing = (シリアル, 容量, 記録日時, 記録元)、current = (ルート, シリアル, ラベル, 容量)、
     others = 同じ名前のほかの記録の数。
     """
     e_serial, e_total, e_at, e_source = existing
     c_root, c_serial, c_label, c_total = current
-    if e_serial and c_serial:
+    if e_serial and c_serial and e_serial == c_serial:
+        verdict = "同じディスク(ボリューム)の中の、別の場所を記録したものです。中身は別のものと思われます。"
+    elif e_serial and c_serial:
         verdict = "シリアル番号が違うため、別のディスクと思われます。"
     else:
         verdict = "シリアル番号が分からない記録があるため、同じディスクかどうかを確かめられません。"
@@ -273,9 +275,7 @@ def name_clash_message(name, existing, current, others=0):
            f"　容量: {val(fmt_size(c_total) if c_total else '')}\n\n")
     if others:
         msg += f"※同じ名前の記録がほかに {others} 件あります。上の【既存の記録】は、いちばん新しいものです。\n\n"
-    msg += ("はい: 既存の記録を、今回のディスクの内容で上書きする\n"
-            "いいえ: 同じ名前のまま、別のディスクとして記録する (おすすめ)")
-    return msg
+    return msg + "どうしますか？"
 
 
 def list_drives():
@@ -1253,6 +1253,51 @@ class Tooltip:
             self._tip = None
 
 
+class ChoiceDialog(tk.Toplevel):
+    """
+    選択肢を、内容が書かれたボタンで選ぶ確認画面。「はい・いいえ」のどちらが何だったかを読み違えて
+    押してしまう事故を避けるために使う。choices は [(キー, ボタンの文)]。閉じたあと result に、
+    押したボタンのキー(やめたときは None)が入る。default のキーのボタンに、最初のフォーカスを置く
+    (default が None なら「やめる」に置く)。
+    """
+
+    def __init__(self, parent, title, message, choices, default=None, cancel_text="やめる"):
+        super().__init__(parent)
+        self.title(title)
+        self.transient(parent)
+        self.resizable(False, False)
+        self.result = None
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=message, justify="left", wraplength=520).pack(anchor="w", pady=(0, 10))
+        self.buttons = {}
+        focus = None
+        for key, text in choices:
+            b = ttk.Button(body, text=text, command=lambda k=key: self._choose(k))
+            b.pack(fill="x", pady=3, ipady=3)
+            b.bind("<Return>", lambda e, w=b: w.invoke())
+            self.buttons[key] = b
+            if key == default:
+                focus = b
+        self.btn_cancel = ttk.Button(body, text=cancel_text, command=self.destroy)
+        self.btn_cancel.pack(fill="x", pady=(10, 0))
+        self.btn_cancel.bind("<Return>", lambda e: self.destroy())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        # 開いた直後から Enter・Esc が効くように、キー入力の先をこの画面のボタンへ移す
+        target = focus or self.btn_cancel
+        target.focus_set()
+        self.after(50, lambda: target.winfo_exists() and target.focus_force())
+
+    def _choose(self, key):
+        self.result = key
+        self.destroy()
+
+
 class ExportTypeDialog(tk.Toplevel):
     """CSVに書き出す種類を選ぶ画面。閉じたあと result に (すべてのディスクか, 種類のリスト, その他も出すか, 追加の拡張子) が入る。
     キャンセルなら result は None"""
@@ -1862,6 +1907,12 @@ class App(tk.Tk):
         self._begin_scan(path, r[0], bool(r[1]), r[2], disk_id, disk_info_csv(self.conn, disk_id),
                          disk_read_zip(self.conn, disk_id))
 
+    def ask_choice(self, title, message, choices, default=None, cancel_text="やめる"):
+        """内容を書いたボタンで選んでもらう。押したボタンのキーを返す(やめたときは None)"""
+        dlg = ChoiceDialog(self, title, message, choices, default, cancel_text)
+        self.wait_window(dlg)
+        return dlg.result
+
     def _begin_scan(self, root, name, folders_only, max_depth, replace_id, read_info, read_zip=True):
         self.cancel.clear()
         self.scanning = True
@@ -1938,11 +1989,7 @@ class App(tk.Tk):
         replace_id = None
         row = None
         if same:  # 同じディスクを読み直すとき
-            msg = f"このディスクは「{same[1]}」として記録済みです。\n\n"
-            msg += "はい: 今の内容で更新する"
-            if name != same[1]:
-                msg += f" (名前は「{name}」に変わります)"
-            msg += "\nいいえ: 前の記録を残して、別に記録する"
+            msg = f"このディスクは「{same[1]}」として記録済みです。"
             prev = self.conn.execute("SELECT folders_only,max_depth FROM disks WHERE id=?",
                                      (same[0],)).fetchone()
             o = self._rec_options()
@@ -1951,10 +1998,15 @@ class App(tk.Tk):
                 was = rec_summary(bool(prev[0]), prev[1] is not None, prev[1], True)[0].rsplit(" / ", 2)[0]
                 now = rec_summary(o["folders_only"], o["depth_mode"], o["depth"], True)[0].rsplit(" / ", 2)[0]
                 msg += f"\n\n※記録範囲が前回と違います。\n　前回: {was}\n　今回: {now}"
-            ans = messagebox.askyesnocancel(APP_NAME, msg)
+            update = "今の内容で更新する"
+            if name != same[1]:
+                update += f" (名前は「{name}」に変わります)"
+            ans = self.ask_choice("記録済みのディスクです", msg + "\n\nどうしますか？", [
+                ("update", update),
+                ("separate", "前の記録を残して、別の記録として追加する")], default="update")
             if ans is None:
                 return
-            if ans:
+            if ans == "update":
                 replace_id = same[0]
         else:
             clash = self.conn.execute(
@@ -1962,19 +2014,32 @@ class App(tk.Tk):
                 "ORDER BY recorded_at DESC", (name,)).fetchall()
             row = clash[0] if clash else None
         if row:
-            # 名前だけが同じ(シリアル番号は一致していない)。別のディスクの記録をうっかり上書きしないよう、
-            # 両方の情報を見せ、既定は「いいえ」(別に記録する)にする。Enterだけでは上書きにならない
+            # 名前だけが同じで、同じ記録ではない(別のディスク、または同じディスクの別のフォルダ)。
+            # 別の記録をうっかり上書きしないよう、「はい・いいえ」ではなく内容を書いたボタンで選んでもらい、
+            # 上書きはもう一度確かめる。どちらの画面も、最初のフォーカスは上書きのボタンに置かない
             try:
                 now_total = shutil.disk_usage(root).total
             except OSError:
                 now_total = None
-            ans = messagebox.askyesnocancel(
-                APP_NAME, name_clash_message(name, row[1:], (root, serial, _label, now_total),
-                                             others=len(clash) - 1),
-                default=messagebox.NO, icon="warning", parent=self)
+            ans = self.ask_choice(
+                "同じ名前の記録があります",
+                name_clash_message(name, row[1:], (root, serial, _label, now_total),
+                                   others=len(clash) - 1),
+                [("separate", "同じ名前のまま、別の記録として追加する (おすすめ)"),
+                 ("overwrite", "既存の記録を、今回の内容で上書きする…")], default="separate")
             if ans is None:
                 return
-            if ans:
+            if ans == "overwrite":
+                sure = self.ask_choice(
+                    "上書きの確認",
+                    f"「{name}」の既存の記録を、今回の内容に置き換えます。\n\n"
+                    f"　消える記録: {row[4] or '(不明)'}  (記録日 {fmt_time(row[3]) or '不明'})\n"
+                    f"　今回の内容: {root}\n\n"
+                    "既存の記録にあった中身の一覧は、台帳から消えます(ディスク本体のファイルは消えません)。\n"
+                    "元には戻せません。本当に上書きしますか？",
+                    [("overwrite", "上書きする")], default=None, cancel_text="やめる (上書きしない)")
+                if sure != "overwrite":
+                    return
                 replace_id = row[0]
         o = self._rec_options()
         self._begin_scan(root, name, o["folders_only"], o["depth"] if o["depth_mode"] else None,

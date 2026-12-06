@@ -232,10 +232,15 @@ def test_name_clash_message():
                                  ("G:\\", 0x5555AAAA, "NEWHDD", 4 * 1024 ** 4), others=0)
     for part in ("シリアル番号が違うため、別のディスクと思われます。",
                  "【既存の記録】", "シリアル: A3F2-9B1C", "容量: 2.00 TB", "記録元: E:\\",
-                 "【今回のディスク】", "場所: G:\\", "シリアル: 5555-AAAA", "ラベル: NEWHDD", "容量: 4.00 TB",
-                 "いいえ: 同じ名前のまま、別のディスクとして記録する"):
+                 "【今回のディスク】", "場所: G:\\", "シリアル: 5555-AAAA", "ラベル: NEWHDD", "容量: 4.00 TB"):
         check(f"確認文に「{part}」がある", part in msg, True)
     check("ほかの同名が無ければ注記なし", "ほかに" in msg, False)
+    check("「はい・いいえ」の説明は入れない(ボタンで選ぶため)", "はい:" in msg or "いいえ:" in msg, False)
+    same_vol = app.name_clash_message("作業用", (0xA3F29B1C, 2 * 1024 ** 4, 0, "E:\\Rec\\Anime"),
+                                      ("E:\\Rec\\Drama", 0xA3F29B1C, "HDD", 2 * 1024 ** 4))
+    check("同じボリュームの別フォルダでは「シリアル番号が違う」と言わない",
+          ("シリアル番号が違う" in same_vol, "同じディスク(ボリューム)の中の、別の場所" in same_vol), (False, True))
+    check("同じボリュームでも、両方の場所が分かる", "記録元: E:\\Rec\\Anime" in same_vol and "場所: E:\\Rec\\Drama" in same_vol, True)
     old = app.name_clash_message("X", (None, None, None, ""), ("G:\\", 1, "", None), others=2)
     check("シリアル不明の旧記録では言い切らない", "確かめられません" in old and "別のディスクと思われます" not in old, True)
     check("ほかの同名の件数を知らせる", "ほかに 2 件" in old, True)
