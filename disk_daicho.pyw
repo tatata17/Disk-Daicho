@@ -29,13 +29,15 @@ import threading
 import time
 import tkinter as tk
 import urllib.request
+import base64
+import ctypes
 import webbrowser
 import zipfile
 from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 APP_NAME = "ディスク台帳"
-APP_VERSION = "2026.12.07.2"
+APP_VERSION = "2026.12.07.3"
 VIEWER_URL = "https://tatata17.github.io/Disk-Daicho/"   # 書き出したCSVをブラウザで見るページ
 UPDATE_BASE_URL = "https://raw.githubusercontent.com/tatata17/Disk-Daicho/main/"
 UPDATE_INFO_FILE = "version.json"
@@ -659,9 +661,12 @@ def drive_letter_of(path):
 
 def run_powershell(script, timeout=40):
     """PowerShell を、窓を出さずに実行して、出力(文字列)を返す。実行できなければ例外"""
-    full = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script
+    full = "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script
+    # 命令は -EncodedCommand で渡す(引用符や記号が、途中で解釈されて変わってしまうのを避ける)
+    encoded = base64.b64encode(full.encode("utf-16-le")).decode("ascii")
     out = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", full],
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-EncodedCommand", encoded],
         capture_output=True, timeout=timeout, creationflags=0x08000000)  # CREATE_NO_WINDOW
     return out.stdout.decode("utf-8", "replace")
 
@@ -723,42 +728,242 @@ def describe_blocker(name, pid, own_pid=None):
     return text + "\n　→ このソフトで、このディスクのファイルを開いていないか確かめて、閉じてください。"
 
 
-def eject_drive(root, run=run_powershell, exists=os.path.isdir, sleep=time.sleep, clock=time.time):
+def disk_info_script(letter):
+    """ドライブの種類(2:取り外し可 3:固定 5:CD/DVD)、接続の種類、機器のID を JSON で出す PowerShell"""
+    return ("$r=@{type=$null;iface='';pnp='';model=''}; try { "
+            "$ld=Get-CimInstance Win32_LogicalDisk -Filter ('DeviceID=' + [char]39 + '%s:' + [char]39); if ($ld) { $r.type=[int]$ld.DriveType; "
+            "$p=Get-CimAssociatedInstance -InputObject $ld -ResultClassName Win32_DiskPartition | Select-Object -First 1; "
+            "if ($p) { $d=Get-CimAssociatedInstance -InputObject $p -ResultClassName Win32_DiskDrive | Select-Object -First 1; "
+            "if ($d) { $r.iface=[string]$d.InterfaceType; $r.pnp=[string]$d.PNPDeviceID; $r.model=[string]$d.Model } } } "
+            "} catch { }; ConvertTo-Json -Compress -InputObject $r" % letter)
+
+
+def suspects_script(letter):
+    """
+    そのドライブを使っていそうなソフトを JSON で出す PowerShell。次の3つを調べる(確実な証拠ではなく、心当たり):
+      exe    実行ファイルがそのドライブにある
+      cmd    起動するときの指定(コマンドライン)に、そのドライブのパスが入っている
+      window エクスプローラーのウィンドウで、そのドライブのフォルダを開いている
+    """
+    return ("$d='%s:\\'; $out=@(); try { Get-CimInstance Win32_Process | ForEach-Object { $why=$null; "
+            "if ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($d,[StringComparison]::OrdinalIgnoreCase)) { $why='exe' } "
+            "elseif ($_.CommandLine -and $_.CommandLine.IndexOf($d,[StringComparison]::OrdinalIgnoreCase) -ge 0) { $why='cmd' }; "
+            "if ($why -and $_.ProcessId -ne $PID) { $out += @{name=[string]$_.Name; pid=[int]$_.ProcessId; why=$why; path=''} } } } catch { }; "
+            "try { foreach ($w in (New-Object -ComObject Shell.Application).Windows()) { $p=$null; "
+            "try { $p=$w.Document.Folder.Self.Path } catch { }; "
+            "if ($p -and $p.StartsWith($d,[StringComparison]::OrdinalIgnoreCase)) { "
+            "$out += @{name='explorer.exe'; pid=0; why='window'; path=[string]$p} } } } catch { }; "
+            "ConvertTo-Json -Compress -InputObject @($out)" % letter)
+
+
+def parse_json_output(text, default):
+    """PowerShell の出力から JSON を取り出す。読めなければ default"""
+    text = text or ""
+    starts = [i for i in (text.find("{"), text.find("[")) if i >= 0]
+    if not starts:
+        return default
+    try:
+        value = json.loads(text[min(starts):].strip())
+    except ValueError:
+        return default
+    if isinstance(default, list):
+        return value if isinstance(value, list) else [value]
+    return value if isinstance(value, type(default)) else default
+
+
+def parse_suspects(text, own_pid=None):
+    """suspects_script の出力を [(名前, プロセス番号, 理由, パス)] にする。自分自身と重複は除く"""
+    out = []
+    for x in parse_json_output(text, []):
+        if not isinstance(x, dict) or not x.get("name"):
+            continue
+        try:
+            pid = int(x.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        item = (str(x["name"]), pid, str(x.get("why") or ""), str(x.get("path") or ""))
+        if (own_pid is None or pid != own_pid) and item not in out:
+            out.append(item)
+    return out
+
+
+def describe_suspect(name, pid, why, path):
+    head = f"{name}" + (f"  (プロセス番号 {pid})" if pid else "")
+    if why == "window":
+        return head + f"\n　→ エクスプローラーで、このディスクのフォルダを開いています: {path}\n　　 そのウィンドウを閉じてください。"
+    if why == "exe":
+        return head + "\n　→ このディスクに入っているプログラムが動いています。終了してください。"
+    return head + "\n　→ 起動したときに、このディスクのファイルやフォルダを指定されています。開いていれば閉じてください。"
+
+
+PNP_VETO_NAMES = {1: "古い方式の機器", 2: "閉じる処理の待ち", 3: "アプリ", 4: "サービス", 5: "開いたままのファイルがある",
+                  6: "機器", 7: "ドライバー", 8: "不正な要求", 9: "電力不足", 10: "無効にできない機器",
+                  11: "古い方式のドライバー", 12: "権限不足"}
+
+
+def native_pnp_eject(pnp_id):
+    """
+    Windows の「ハードウェアを安全に取り外す」と同じ要求(CM_Request_Device_Eject)を出す。
+    pnp_id はディスクの機器ID。その親が USB の機器のときだけ、親を取り外す(内蔵ディスクの親=コントローラーには
+    絶対に要求しない)。{"stage": …, "cr": 結果の番号(0が成功), "veto_type": 断った種類, "veto_name": 断った相手,
+    "parent": 親の機器ID} を返す。
+    """
+    cm = ctypes.WinDLL("cfgmgr32")
+    dev = ctypes.c_uint32(0)
+    cr = cm.CM_Locate_DevNodeW(ctypes.byref(dev), ctypes.c_wchar_p(pnp_id), 0)
+    if cr:
+        return {"stage": "locate", "cr": cr}
+    parent = ctypes.c_uint32(0)
+    cr = cm.CM_Get_Parent(ctypes.byref(parent), dev, 0)
+    if cr:
+        return {"stage": "parent", "cr": cr}
+    buf = ctypes.create_unicode_buffer(512)
+    cr = cm.CM_Get_Device_IDW(parent, buf, 512, 0)
+    if cr:
+        return {"stage": "parent_id", "cr": cr}
+    parent_id = buf.value
+    if not parent_id.upper().startswith("USB\\"):
+        return {"stage": "not_usb", "cr": None, "parent": parent_id}
+    veto, name, cr = ctypes.c_int(0), ctypes.create_unicode_buffer(260), 0
+    for attempt in range(2):   # 1回目で断られても、少し待つと通ることがある
+        veto.value = 0
+        name.value = ""
+        cr = cm.CM_Request_Device_EjectW(parent, ctypes.byref(veto), name, 260, 0)
+        if cr == 0 and veto.value == 0:
+            break
+        if attempt == 0:
+            time.sleep(1.5)
+    return {"stage": "eject", "cr": cr, "veto_type": veto.value, "veto_name": name.value, "parent": parent_id}
+
+
+def native_media_eject(letter):
+    """
+    CD・DVD・BD のドライブからディスクを出す。ほかのソフトが使っているとき(ロックできないとき)は、何もせずに戻る
+    (使用中のまま無理に外すことはしない)。{"stage": "ejected" / "lock_failed" / "open_failed" / …, "winerror": 番号}
+    """
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                                    ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                                    ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = k32.CreateFileW("\\\\.\\%s:" % letter, 0x80000000, 3, None, 3, 0, None)  # 読み取りで開く
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        return {"stage": "open_failed", "winerror": ctypes.get_last_error()}
+    got = ctypes.c_uint32(0)
+
+    def ioctl(code):
+        return bool(k32.DeviceIoControl(handle, code, None, 0, None, 0, ctypes.byref(got), None))
+
+    try:
+        locked = False
+        for _ in range(6):
+            if ioctl(0x00090018):      # FSCTL_LOCK_VOLUME: だれも使っていなければ成功する
+                locked = True
+                break
+            time.sleep(0.5)
+        if not locked:
+            return {"stage": "lock_failed", "winerror": ctypes.get_last_error()}
+        ioctl(0x00090020)              # FSCTL_DISMOUNT_VOLUME
+        if not ioctl(0x002D4808):      # IOCTL_STORAGE_EJECT_MEDIA
+            return {"stage": "eject_failed", "winerror": ctypes.get_last_error()}
+        return {"stage": "ejected", "winerror": 0}
+    finally:
+        k32.CloseHandle(handle)
+
+
+NATIVE_EJECT = {"pnp": native_pnp_eject, "media": native_media_eject}
+
+
+def eject_drive(root, run=run_powershell, exists=os.path.isdir, sleep=time.sleep, clock=time.time,
+                native=None, own_pid=None):
     """
     ドライブを取り出す。結果を辞書で返す:
-      {"ok": True}                                  取り出せた(ドライブが見えなくなった)
-      {"ok": False, "blockers": [(名前, 番号)…]}     取り出せなかった。止めたソフト(分からなければ空)
-      {"ok": False, "error": "…"}                   取り出しを実行できなかった
+      {"ok": True, "log": […]}                      取り出せた(ドライブが見えなくなった)
+      {"ok": False, "blockers": [(名前, 番号)…],     取り出せなかった。blockers は Windows の記録にあった
+       "suspects": [(名前, 番号, 理由, パス)…],        「止めたソフト」、suspects は使っていそうなソフト(心当たり)
+       "veto": (種類, 相手), "log": […]}
+      {"ok": False, "error": "…", "log": […]}       取り出しを実行できなかった
+    log は、何をしてどうなったかの記録(うまくいかないときに原因を調べるため)。
+    やり方は、機器に合わせて順に選ぶ: USBの機器 → 「ハードウェアを安全に取り外す」と同じ要求 /
+    CD・DVD → ディスクを出す / どちらでもない・できない → エクスプローラーの「取り出し」。
     ディスクには何も書き込まない。ほかのソフトを終了させることもしない。
     """
+    log = []
     letter = drive_letter_of(root)
     if not letter:
-        return {"ok": False, "error": "ドライブ文字が分かりません。"}
+        return {"ok": False, "error": "ドライブ文字が分かりません。", "log": log}
+    if native is None:
+        native = NATIVE_EJECT if IS_WIN else {}
     drive_root = letter + ":\\"
     start = clock()
+    info = {}
     try:
-        out = run(eject_script(letter)).strip()
+        info = parse_json_output(run(disk_info_script(letter)), {})
     except Exception as ex:  # noqa: BLE001
-        return {"ok": False, "error": f"取り出しを実行できませんでした。({type(ex).__name__}: {ex})"}
-    if out.startswith("NODRIVE"):
-        return {"ok": not exists(drive_root), "error": "そのドライブが見つかりません。"}
-    if out.startswith("ERROR"):
-        return {"ok": False, "error": "取り出しを実行できませんでした。" + out[5:].strip()}
+        log.append(f"機器の情報: 取得できず ({type(ex).__name__}: {ex})")
+    kind, pnp = info.get("type"), info.get("pnp") or ""
+    log.append(f"ドライブの種類: {kind} / 接続: {info.get('iface') or '不明'} / 機器: {pnp or '不明'}")
+    method, veto = None, None
+
+    if pnp and native.get("pnp"):
+        try:
+            r = native["pnp"](pnp)
+        except Exception as ex:  # noqa: BLE001
+            r = {"stage": "error", "error": f"{type(ex).__name__}: {ex}"}
+        log.append("安全な取り外しの要求: " + ", ".join(f"{k}={v}" for k, v in r.items()))
+        if r.get("stage") == "eject":
+            method = "pnp"
+            if r.get("cr") or r.get("veto_type"):
+                veto = (r.get("veto_type") or 0, r.get("veto_name") or "")
+    if method is None and kind == 5 and native.get("media"):
+        try:
+            r = native["media"](letter)
+        except Exception as ex:  # noqa: BLE001
+            r = {"stage": "error", "error": f"{type(ex).__name__}: {ex}"}
+        log.append("ディスクを出す要求: " + ", ".join(f"{k}={v}" for k, v in r.items()))
+        if r.get("stage") in ("ejected", "lock_failed"):
+            method = "media"
+    if method is None:
+        try:
+            out = run(eject_script(letter)).strip()
+        except Exception as ex:  # noqa: BLE001
+            log.append(f"エクスプローラーの取り出し: 実行できず ({type(ex).__name__}: {ex})")
+            return {"ok": False, "error": f"取り出しを実行できませんでした。({type(ex).__name__}: {ex})", "log": log}
+        log.append(f"エクスプローラーの取り出し: {out[:200] or '(出力なし)'}")
+        if out.startswith("NODRIVE"):
+            return {"ok": not exists(drive_root), "error": "そのドライブが見つかりません。", "log": log}
+        if out.startswith("ERROR"):
+            return {"ok": False, "error": "取り出しを実行できませんでした。" + out[5:].strip(), "log": log}
+        method = "shell"
+
     deadline = clock() + EJECT_WAIT_SEC
     while exists(drive_root):
         if clock() >= deadline:
             break
         sleep(0.5)
     if not exists(drive_root):
-        return {"ok": True}
+        log.append("結果: ドライブが見えなくなった(取り出せた)")
+        return {"ok": True, "log": log}
+    log.append("結果: ドライブが見えたまま(取り出せていない)")
+    blockers, suspects = [], []
     try:
-        blockers = parse_removal_events(run(removal_events_script(clock() - start + 5)))
-    except Exception:  # noqa: BLE001
-        blockers = []
-    return {"ok": False, "blockers": blockers}
+        raw = run(removal_events_script(clock() - start + 5))
+        blockers = parse_removal_events(raw)
+        log.append(f"Windowsの記録(ID 225): {raw.count('<Event')} 件、読み取れたソフト {len(blockers)} 件")
+    except Exception as ex:  # noqa: BLE001
+        log.append(f"Windowsの記録(ID 225): 読めず ({type(ex).__name__}: {ex})")
+    try:
+        suspects = parse_suspects(run(suspects_script(letter)), own_pid)
+        log.append(f"使っていそうなソフトの調べ: {len(suspects)} 件")
+    except Exception as ex:  # noqa: BLE001
+        log.append(f"使っていそうなソフトの調べ: できず ({type(ex).__name__}: {ex})")
+    return {"ok": False, "blockers": blockers, "suspects": suspects, "veto": veto, "log": log}
 
 
-# ---------------------------------------------------------------- zip の中身
+# ---------------------------------------------------------------- zip の中身# ---------------------------------------------------------------- zip の中身
 def _zip_time(date_time):
     try:
         return time.mktime(tuple(date_time) + (0, 0, -1))
@@ -2044,9 +2249,10 @@ class App(tk.Tk):
         for b in self.banner_buttons + self.eject_buttons:
             b.configure(state="disabled")
         self.btn_rec.configure(state="disabled")
-        self.var_status.set(f"「{name}」({drive}) を取り出しています… (10秒ほどかかることがあります)")
+        self.var_status.set(f"「{name}」({drive}) を取り出しています… (20秒ほどかかることがあります)")
         result = queue.Queue()
-        threading.Thread(target=lambda: result.put(eject_drive(path)), daemon=True).start()
+        own = os.getpid()
+        threading.Thread(target=lambda: result.put(eject_drive(path, own_pid=own)), daemon=True).start()
 
         def poll():
             try:
@@ -2069,20 +2275,31 @@ class App(tk.Tk):
                                        f"{res['error']}\n\nディスクは取り外さないでください。", parent=self)
                 return
             blockers = res.get("blockers") or []
+            # Windows の記録にあったものと同じプロセスは、心当たりの側には出さない
+            known = {p for _n, p in blockers if p}
+            suspects = [x for x in (res.get("suspects") or []) if x[1] not in known or not x[1]]
+            text = f"「{name}」({drive}) を取り出せませんでした。\n"
             if blockers:
-                lines = "\n\n".join("・" + describe_blocker(n, p, os.getpid()) for n, p in blockers)
-                messagebox.showwarning(
-                    APP_NAME, f"「{name}」({drive}) を取り出せませんでした。\n次のソフトが使っています。\n\n"
-                    f"{lines}\n\n閉じたあと、もう一度「取り出す」を押してください。\n"
-                    "それまで、ディスクは取り外さないでください。", parent=self)
-            else:
-                messagebox.showwarning(
-                    APP_NAME, f"「{name}」({drive}) を取り出せませんでした。\n"
-                    "使っているソフトは、分かりませんでした。\n\n"
-                    "・このディスクのファイルやフォルダを開いているソフト(プレーヤー、エクスプローラーなど)を閉じる\n"
-                    "・コピーや書き込みが終わるまで待つ\n"
-                    "のあと、もう一度「取り出す」を押してください。\n"
-                    "それまで、ディスクは取り外さないでください。", parent=self)
+                text += ("\n【Windows の記録にあった、取り出しを止めたソフト】\n"
+                         + "\n".join("・" + describe_blocker(n, p, os.getpid()) for n, p in blockers) + "\n")
+            if suspects:
+                text += ("\n【このディスクを使っていそうなソフト】\n"
+                         + "\n".join("・" + describe_suspect(*x) for x in suspects[:8])
+                         + (f"\n　…ほか {len(suspects) - 8} 件" if len(suspects) > 8 else "") + "\n")
+            if not blockers and not suspects:
+                text += ("使っているソフトは、分かりませんでした。\n\n"
+                         "・このディスクのファイルやフォルダを開いているソフト(プレーヤー、エクスプローラーなど)を閉じる\n"
+                         "・コピーや書き込みが終わるまで待つ\n")
+                veto = res.get("veto")
+                if veto and (veto[0] or veto[1]):
+                    text += (f"\nWindows の返答: {PNP_VETO_NAMES.get(veto[0], '不明')}"
+                             + (f" ({veto[1]})" if veto[1] else "") + "\n")
+            text += ("\n閉じたあと、もう一度「取り出す」を押してください。\n"
+                     "それまで、ディスクは取り外さないでください。")
+            if not blockers:   # 原因を言い切れないときは、調べた内容も添える(不具合の報告に使える)
+                text += ("\n\n――― 調べた内容 (Ctrl+C でこの画面の文をコピーできます) ―――\n"
+                         + "\n".join(res.get("log") or []))
+            messagebox.showwarning(APP_NAME, text, parent=self)
 
         self.after(300, poll)
 

@@ -585,7 +585,7 @@ def test_eject():
     check("Windows自身は、待つ案内", "Windows 自身" in app.describe_blocker("System", 4), True)
     check("このソフト自身", "ディスク台帳" in app.describe_blocker("C:\\Py\\pythonw.exe", 77, own_pid=77), True)
 
-    def fake(present_after, events="", out="DONE", fail=False):
+    def fake(present_after, events="", out="DONE", fail=False, info=None, suspects="[]"):
         """取り出しのまねをする。present_after: 取り出しのあとドライブが見えるか"""
         state = {"now": 1000.0, "ran": [], "ejected": False}
 
@@ -596,6 +596,10 @@ def test_eject():
             if "InvokeVerb" in script:
                 state["ejected"] = True
                 return out
+            if "Win32_DiskDrive" in script:
+                return app.json.dumps(info or {"type": 3, "iface": "", "pnp": "", "model": ""})
+            if "Win32_Process" in script:
+                return suspects
             return events
 
         def exists(path):
@@ -604,25 +608,121 @@ def test_eject():
         def sleep(sec):
             state["now"] += sec
 
-        return state, dict(run=run, exists=exists, sleep=sleep, clock=lambda: state["now"])
+        return state, dict(run=run, exists=exists, sleep=sleep, clock=lambda: state["now"], native={})
+
+    def ran(st, mark):
+        return [x for x in st["ran"] if mark in x]
 
     st, kw = fake(present_after=False)
-    check("取り出せた", app.eject_drive("G:\\", **kw), {"ok": True})
-    check("取り出せたときは、記録を調べに行かない", len(st["ran"]), 1)
+    r = app.eject_drive("G:\\", **kw)
+    check("取り出せた", r["ok"], True)
+    check("取り出せたときは、止めたソフトを調べに行かない", (len(ran(st, "Id=225")), len(ran(st, "Win32_Process"))), (0, 0))
     st, kw = fake(present_after=True, events=one)
     r = app.eject_drive("G:\\Rec\\Anime", **kw)
     check("取り出せず、止めたソフトが分かる", (r["ok"], [(app.ntpath.basename(n), p) for n, p in r["blockers"]]),
           (False, [("player.exe", 1234)]))
-    check("フォルダで記録したものも、ドライブごと取り出す", "ParseName('G:')" in st["ran"][0], True)
+    check("フォルダで記録したものも、ドライブごと取り出す", "ParseName('G:')" in ran(st, "InvokeVerb")[0], True)
     check("決めた時間だけ待ってから調べる", st["now"] - 1000.0 >= app.EJECT_WAIT_SEC, True)
     st, kw = fake(present_after=True)
-    check("取り出せず、ソフトは分からない", app.eject_drive("G:\\", **kw), {"ok": False, "blockers": []})
+    r = app.eject_drive("G:\\", **kw)
+    check("取り出せず、ソフトは分からない", (r["ok"], r["blockers"], r["suspects"]), (False, [], []))
+    check("何をしたかの記録が残る", any("エクスプローラーの取り出し: DONE" in x for x in r["log"])
+          and any("取り出せていない" in x for x in r["log"]) and any("ID 225" in x for x in r["log"]), True)
     st, kw = fake(present_after=True, fail=True)
     r = app.eject_drive("G:\\", **kw)
     check("PowerShellを動かせないとき", (r["ok"], "実行できませんでした" in r["error"]), (False, True))
     st, kw = fake(present_after=True, out="ERROR アクセスが拒否されました")
     check("取り出しでエラー", app.eject_drive("G:\\", **kw)["error"], "取り出しを実行できませんでした。アクセスが拒否されました")
     check("ドライブ文字が無いパスは何もしない", app.eject_drive("/mnt/x", **fake(True)[1])["ok"], False)
+
+    # 使っていそうなソフト(心当たり)
+    sus = app.json.dumps([{"name": "vlc.exe", "pid": 4321, "why": "cmd", "path": ""},
+                          {"name": "tool.exe", "pid": 77, "why": "exe", "path": ""},
+                          {"name": "pythonw.exe", "pid": 999, "why": "cmd", "path": ""},
+                          {"name": "explorer.exe", "pid": 0, "why": "window", "path": "G:\\録画"}])
+    check("心当たりを読み取る(自分自身は除く)", app.parse_suspects(sus, own_pid=999),
+          [("vlc.exe", 4321, "cmd", ""), ("tool.exe", 77, "exe", ""), ("explorer.exe", 0, "window", "G:\\録画")])
+    check("1件だけ(配列でない形)でも読める", app.parse_suspects('{"name":"a.exe","pid":5,"why":"exe"}'), [("a.exe", 5, "exe", "")])
+    check("空や壊れた出力は空", (app.parse_suspects(""), app.parse_suspects("xx [oops"), app.parse_suspects("[]")), ([], [], []))
+    check("エクスプローラーのウィンドウの案内", "G:\\録画" in app.describe_suspect("explorer.exe", 0, "window", "G:\\録画"), True)
+    st, kw = fake(present_after=True, suspects=sus)
+    r = app.eject_drive("G:\\", own_pid=999, **kw)
+    check("Windowsの記録に無くても、心当たりを返す", [x[0] for x in r["suspects"]], ["vlc.exe", "tool.exe", "explorer.exe"])
+    check("調べるのは、取り出すドライブだけ", "$d='G:\\'" in ran(st, "Win32_Process")[0], True)
+
+    # USB の機器: 「安全な取り外し」と同じ要求を使う
+    usb = {"type": 3, "iface": "USB", "pnp": "USBSTOR\\DISK&VEN_X\\123&0", "model": "X"}
+    calls = []
+
+    def pnp_ok(pnp_id):
+        calls.append(pnp_id)
+        st["ejected"] = True
+        return {"stage": "eject", "cr": 0, "veto_type": 0, "veto_name": "", "parent": "USB\\VID_1&PID_2\\123"}
+
+    st, kw = fake(present_after=False, info=usb)
+    kw["native"] = {"pnp": pnp_ok}
+    r = app.eject_drive("G:\\", **kw)
+    check("USBなら安全な取り外しの要求を使い、エクスプローラーの取り出しは使わない",
+          (r["ok"], calls, len(ran(st, "InvokeVerb"))), (True, [usb["pnp"]], 0))
+
+    def pnp_veto(pnp_id):
+        st["ejected"] = True
+        return {"stage": "eject", "cr": 23, "veto_type": 5, "veto_name": "STORAGE\\Volume\\x", "parent": "USB\\V"}
+
+    st, kw = fake(present_after=True, info=usb, events=one)
+    kw["native"] = {"pnp": pnp_veto}
+    r = app.eject_drive("G:\\", **kw)
+    check("断られたら、断った種類と止めたソフトを返す",
+          (r["ok"], r["veto"], [app.ntpath.basename(n) for n, _p in r["blockers"]], len(ran(st, "InvokeVerb"))),
+          (False, (5, "STORAGE\\Volume\\x"), ["player.exe"], 0))
+    check("断った種類の説明", app.PNP_VETO_NAMES[5], "開いたままのファイルがある")
+
+    st, kw = fake(present_after=False, info=dict(usb, iface="IDE"))
+    kw["native"] = {"pnp": lambda pnp_id: {"stage": "not_usb", "cr": None, "parent": "PCI\\VEN_8086"}}
+    r = app.eject_drive("G:\\", **kw)
+    check("親がUSBでない機器(内蔵ディスクなど)には要求せず、エクスプローラーの取り出しにする",
+          (r["ok"], len(ran(st, "InvokeVerb")), any("not_usb" in x for x in r["log"])), (True, 1, True))
+
+    def boom(pnp_id):
+        raise OSError("dll")
+
+    st, kw = fake(present_after=False, info=usb)
+    kw["native"] = {"pnp": boom}
+    check("要求そのものが失敗しても、エクスプローラーの取り出しに切り替える",
+          (app.eject_drive("G:\\", **kw)["ok"], len(ran(st, "InvokeVerb"))), (True, 1))
+
+    # CD・DVD
+    def media(result):
+        def run_media(letter):
+            if result == "ejected":
+                st["ejected"] = True
+            return {"stage": result, "winerror": 0 if result == "ejected" else 5}
+        return run_media
+
+    st, kw = fake(present_after=False, info={"type": 5, "iface": "", "pnp": "", "model": ""})
+    kw["native"] = {"media": media("ejected")}
+    check("CD・DVDはディスクを出す", (app.eject_drive("G:\\", **kw)["ok"], len(ran(st, "InvokeVerb"))), (True, 0))
+    st, kw = fake(present_after=True, info={"type": 5, "iface": "", "pnp": "", "model": ""}, suspects=sus)
+    kw["native"] = {"media": media("lock_failed")}
+    st["ejected"] = True
+    r = app.eject_drive("G:\\", **kw)
+    check("CD・DVDが使用中なら無理に出さず、心当たりを返す", (r["ok"], len(r["suspects"]), len(ran(st, "InvokeVerb"))), (False, 4, 0))
+
+    # PowerShell への渡し方
+    seen = {}
+
+    class Done:
+        stdout = "結果".encode("utf-8")
+
+    def fake_run(cmd, **kw2):
+        seen["cmd"] = cmd
+        return Done()
+
+    with mock.patch.object(app.subprocess, "run", fake_run):
+        out = app.run_powershell("'a \"b\" $c | d'")
+    sent = app.base64.b64decode(seen["cmd"][-1]).decode("utf-16-le")
+    check("命令は符号化して渡す(引用符や記号が途中で変わらない)",
+          (seen["cmd"][-2], sent.endswith("'a \"b\" $c | d'"), out), ("-EncodedCommand", True, "結果"))
     src = open(str(ROOT / "disk_daicho.pyw"), encoding="utf-8").read()
     check("ほかのソフトを終了させる命令は入れていない",
           [w for w in ("taskkill", "Stop-Process", "TerminateProcess", ".kill(", ".terminate(") if w in src], [])
