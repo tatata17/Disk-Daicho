@@ -148,142 +148,341 @@ const TYPES = {
 };
 const PAGE = 300;
 
-/* ---------- CSVの読み取り (引用符・セル内改行に対応) ---------- */
-function parseCSV(text) {
-  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-  const rows = [];
-  let row = [], i = 0;
-  const n = text.length;
-  while (i < n) {
-    let cell;
-    if (text[i] === '"') {
-      let s = "";
-      i++;
-      for (;;) {
-        const j = text.indexOf('"', i);
-        if (j < 0) { s += text.slice(i); i = n; break; }
-        s += text.slice(i, j);
-        if (text[j + 1] === '"') { s += '"'; i = j + 2; } else { i = j + 1; break; }
-      }
-      cell = s;
-      while (i < n && text[i] !== "," && text[i] !== "\n" && text[i] !== "\r") i++;
-    } else {
-      let j = i;
-      while (j < n && text[j] !== "," && text[j] !== "\n" && text[j] !== "\r") j++;
-      cell = text.slice(i, j);
-      i = j;
-    }
-    row.push(cell);
-    if (i >= n) break;
-    if (text[i] === ",") { i++; if (i >= n) row.push(""); continue; }
-    if (text[i] === "\r" && text[i + 1] === "\n") i++;
-    i++;
-    rows.push(row);
-    row = [];
+/* ---------- 1件分のデータ ----------
+   数百万件でもブラウザのメモリに収まるよう、持つ項目を絞っている。
+   n 名前 / p 上のフォルダ / f 印(1:フォルダ 2:zipの中) / s サイズ / m 更新日時(1970年からの分。0は不明)
+   e 拡張子 / c 中身(フォルダとzipだけ) / x まれにしか無い情報(番組情報 pi・メモ note) */
+class Item {
+  constructor(n, p, f, s, m, e) {
+    this.n = n; this.p = p; this.f = f; this.s = s; this.m = m; this.e = e; this.c = null; this.x = null;
   }
-  if (row.length) rows.push(row);
-  return rows;
+  get d() { return (this.f & 1) !== 0; }
+  get z() { return (this.f & 2) !== 0; }
+  get pi() { return this.x ? this.x.pi || null : null; }
+  get note() { return this.x ? this.x.note || "" : ""; }
+  get disk() { let x = this; while (x.p) x = x.p; return x.dk; }
 }
 
-/* ---------- 台帳データの組み立て ---------- */
-function newModel() { return { disks: new Map() }; }
+function newModel() { return { disks: new Map(), exts: new Map() }; }
 
 function getDisk(model, name) {
   let d = model.disks.get(name);
   if (!d) {
-    d = { name, root: { n: name, p: null, d: true, c: [], s: 0, m: "", e: "", pi: null },
-          dirs: new Map(), all: [], files: 0, folders: 0 };
-    d.root.disk = d;
-    d.dirs.set("", d.root);
+    const root = new Item(name, null, 1, 0, 0, "");
+    root.c = [];
+    d = { name, root, dirs: new Map([["", root]]), files: 0, folders: 0 };
+    root.dk = d;
     model.disks.set(name, d);
+  } else if (!d.dirs) {
+    rebuildDirs(d);   // 読み終えたあとは場所の索引を捨てている。同じディスクのCSVを足すときに作り直す
   }
   return d;
 }
 
-/* parent の下にあるものが zip の中身かどうか(parent が zip 自身か、zip の中のフォルダ) */
-function inZip(parent) { return !!parent && (parent.z || (!parent.d && !!parent.p)); }
+function rebuildDirs(d) {
+  d.dirs = new Map([["", d.root]]);
+  const stack = [[d.root, ""]];
+  while (stack.length) {
+    const [node, path] = stack.pop();
+    for (const x of node.c) {
+      if (!x.c) continue;
+      const p = path ? path + "\\" + x.n : x.n;
+      d.dirs.set(p, x);
+      stack.push([x, p]);
+    }
+  }
+}
 
-function getDir(disk, path) {
+/* parent の下にあるものが zip の中身かどうか(parent が zip 自身か、zip の中のフォルダ) */
+function inZip(parent) { return !!parent && !!parent.p && (parent.z || !parent.d); }
+
+function getDir(disk, path, name) {
   let node = disk.dirs.get(path);
   if (node) return node;
   const k = path.lastIndexOf("\\");
   const parent = getDir(disk, k < 0 ? "" : path.slice(0, k));
-  node = { n: k < 0 ? path : path.slice(k + 1), p: parent, d: true, c: [], s: 0, m: "", e: "", pi: null, disk,
-           z: inZip(parent) };
+  node = new Item(name !== undefined ? name : (k < 0 ? path : path.slice(k + 1)), parent,
+                  1 | (inZip(parent) ? 2 : 0), 0, 0, "");
+  node.c = [];
   parent.c.push(node);
   disk.dirs.set(path, node);
-  disk.all.push(node);
   if (!node.z) disk.folders++;   // zip の中のフォルダは、件数に入れない
   return node;
 }
 
-/* rows を model に足す。足した行数を返す。台帳のCSVでなければ例外。 */
-function addRows(model, rows) {
-  if (!rows.length) throw new Error("空のファイルです。");
-  const head = rows[0].map(s => s.trim());
-  const col = name => head.indexOf(name);
-  const cDisk = col("ディスク"), cPath = col("パス"), cKind = col("種別");
-  if (cDisk < 0 || cPath < 0 || cKind < 0)
-    throw new Error("ディスク台帳で書き出したCSVではないようです(見出しに「ディスク」「パス」「種別」がありません)。");
-  const cExt = col("拡張子"), cSize = col("サイズ(バイト)"), cTime = col("更新日時"),
-        cTitle = col("番組名"), cBdate = col("放送日"), cBtime = col("開始時刻"),
-        cCh = col("チャンネル"), cDetail = col("番組内容"), cNote = col("メモ");
-  const get = (r, c) => (c >= 0 && r[c] !== undefined ? r[c] : "");
-  let count = 0;
-  for (let i = 1; i < rows.length; i++) {
-    const r = rows[i];
-    const path = get(r, cPath);
-    if (!get(r, cDisk) || !path) continue;
-    const disk = getDisk(model, r[cDisk]);
-    const size = Number(get(r, cSize)) || 0;
-    if (r[cKind] === "フォルダ") {
-      const node = getDir(disk, path);
-      node.s = size;
-      node.m = get(r, cTime);
-      node.note = get(r, cNote);
-    } else {
-      const k = path.lastIndexOf("\\");
-      const parent = getDir(disk, k < 0 ? "" : path.slice(0, k));
-      const title = get(r, cTitle);
-      const node = { n: k < 0 ? path : path.slice(k + 1), p: parent, d: false, c: null, s: size,
-                     m: get(r, cTime), e: get(r, cExt).toLowerCase(), disk, note: get(r, cNote),
-                     pi: title || get(r, cCh) || get(r, cDetail)
-                       ? { title, bdate: get(r, cBdate), btime: get(r, cBtime), ch: get(r, cCh), detail: get(r, cDetail) }
-                       : null };
-      node.z = inZip(parent);
-      parent.c.push(node);
-      disk.all.push(node);
-      if (!node.z) disk.files++;   // zip の中のファイルは、件数に入れない(zip 自体を1ファイルと数える)
-      if (node.e === "zip" && !node.z) {   // 中身の行がこのあと続くので、入れ物として登録しておく
-        node.c = [];
-        disk.dirs.set(path, node);
-      }
-    }
-    count++;
+/* ---------- CSVの読み取り ----------
+   数GBのCSVでも読めるよう、ファイルを少しずつ読み、文字にする前のバイトのまま区切りを探す。
+   (「,」「"」「改行」「\」は、UTF-8 の日本語の途中には出てこないので、バイトのまま探してよい)
+   セルは必要なものだけを文字にして、ファイル全体を文字列として持たない。 */
+const CHUNK_BYTES = 16 * 1024 * 1024;
+const UTF8 = new TextDecoder("utf-8");
+const B_QUOTE = 0x22, B_COMMA = 0x2C, B_LF = 0x0A, B_CR = 0x0D, B_YEN = 0x5C;
+const KIND_FOLDER = new TextEncoder().encode("フォルダ");
+const MAX_FIELDS = 64;
+const FS = new Int32Array(MAX_FIELDS), FE = new Int32Array(MAX_FIELDS), FQ = new Uint8Array(MAX_FIELDS);
+
+function cellText(b, k) {
+  const s = FS[k], e = FE[k];
+  if (s >= e) return "";
+  const t = UTF8.decode(b.subarray(s, e));
+  return FQ[k] === 2 ? t.replace(/""/g, '"') : t;
+}
+
+function cellNum(b, k) {
+  let v = 0;
+  for (let i = FS[k]; i < FE[k]; i++) {
+    const c = b[i] - 48;
+    if (c < 0 || c > 9) break;
+    v = v * 10 + c;
   }
-  for (const d of model.disks.values()) {
+  return v;
+}
+
+/* 「2026-11-01 12:00」→ 1970年からの分。読めなければ 0 */
+function cellTime(b, k) {
+  const s = FS[k];
+  if (FE[k] - s < 16) return 0;
+  const num = (i, len) => {
+    let v = 0;
+    for (let j = s + i; j < s + i + len; j++) {
+      const c = b[j] - 48;
+      if (c < 0 || c > 9) return NaN;
+      v = v * 10 + c;
+    }
+    return v;
+  };
+  const t = Date.UTC(num(0, 4), num(5, 2) - 1, num(8, 2), num(11, 2), num(14, 2));
+  return t === t ? Math.round(t / 60000) : 0;
+}
+
+function fmtTime(m) {
+  if (!m) return "";
+  const t = new Date(m * 60000), z = v => String(v).padStart(2, "0");
+  return `${t.getUTCFullYear()}-${z(t.getUTCMonth() + 1)}-${z(t.getUTCDate())} ${z(t.getUTCHours())}:${z(t.getUTCMinutes())}`;
+}
+
+function cellIs(b, k, bytes) {
+  const s = FS[k];
+  if (FE[k] - s !== bytes.length) return false;
+  for (let i = 0; i < bytes.length; i++) if (b[s + i] !== bytes[i]) return false;
+  return true;
+}
+
+function newLoad(model) {
+  return { model, cols: null, first: true, count: 0, touched: new Set(),
+           lastDisk: null, lastDiskName: null, lastParentBytes: null, lastParent: null };
+}
+
+function readHeader(st, b, nf) {
+  const head = [];
+  for (let k = 0; k < nf; k++) head.push(cellText(b, k).replace(/^﻿/, "").trim());
+  const col = name => head.indexOf(name);
+  const c = { disk: col("ディスク"), path: col("パス"), kind: col("種別"), ext: col("拡張子"),
+              size: col("サイズ(バイト)"), time: col("更新日時"), title: col("番組名"), bdate: col("放送日"),
+              btime: col("開始時刻"), ch: col("チャンネル"), detail: col("番組内容"), note: col("メモ") };
+  if (c.disk < 0 || c.path < 0 || c.kind < 0)
+    throw new Error("ディスク台帳で書き出したCSVではないようです(見出しに「ディスク」「パス」「種別」がありません)。");
+  st.cols = c;
+}
+
+function readRow(st, b, nf) {
+  const C = st.cols;
+  if (C.disk >= nf || C.path >= nf) return;
+  const has = k => k >= 0 && k < nf && FS[k] < FE[k];
+  const text = k => (has(k) ? cellText(b, k) : "");
+  const ps = FS[C.path], pe = FE[C.path];
+  if (ps >= pe) return;
+  const diskName = cellText(b, C.disk);
+  if (!diskName) return;
+  let disk = st.lastDisk;
+  if (diskName !== st.lastDiskName) {
+    disk = st.lastDisk = getDisk(st.model, diskName);
+    st.lastDiskName = diskName;
+    st.lastParentBytes = null;
+    st.touched.add(disk);
+  }
+  // パスを「上のフォルダ」と「名前」に分ける(バイトのまま最後の「\」を探す)
+  let parentPath, name, k = pe - 1;
+  if (FQ[C.path] === 2) {   // 名前に「"」が入っている(まれ)。文字にしてから分ける
+    const full = cellText(b, C.path), j = full.lastIndexOf("\\");
+    parentPath = j < 0 ? "" : full.slice(0, j);
+    name = j < 0 ? full : full.slice(j + 1);
+    k = -1;
+  } else {
+    while (k >= ps && b[k] !== B_YEN) k--;
+    name = UTF8.decode(b.subarray(k >= ps ? k + 1 : ps, pe));
+  }
+  const size = has(C.size) ? cellNum(b, C.size) : 0;
+  const mt = has(C.time) ? cellTime(b, C.time) : 0;
+  const note = text(C.note);
+  if (C.kind < nf && cellIs(b, C.kind, KIND_FOLDER)) {
+    const full = FQ[C.path] === 2 ? (parentPath ? parentPath + "\\" + name : name) : UTF8.decode(b.subarray(ps, pe));
+    const node = getDir(disk, full, name);
+    node.s = size;
+    node.m = mt;
+    if (note) (node.x || (node.x = {})).note = note;
+    st.count++;
+    return;
+  }
+  // 上のフォルダを探す。続く行は同じフォルダのことが多いので、前の行と同じならそのまま使う
+  let parent = null;
+  if (k !== -1) {
+    const len = k >= ps ? k - ps : 0, last = st.lastParentBytes;
+    if (last && last.length === len) {
+      let same = true;
+      for (let i = 0; i < len; i++) if (last[i] !== b[ps + i]) { same = false; break; }
+      if (same) parent = st.lastParent;
+    }
+    if (!parent) {
+      parentPath = len ? UTF8.decode(b.subarray(ps, ps + len)) : "";
+      parent = getDir(disk, parentPath);
+      st.lastParentBytes = b.slice(ps, ps + len);
+      st.lastParent = parent;
+    }
+  } else {
+    parent = getDir(disk, parentPath);
+  }
+  let ext = "";
+  if (has(C.ext)) {
+    const raw = cellText(b, C.ext).toLowerCase(), exts = st.model.exts;
+    ext = exts.get(raw);
+    if (ext === undefined) { exts.set(raw, raw); ext = raw; }
+  }
+  const z = inZip(parent);
+  const node = new Item(name, parent, z ? 2 : 0, size, mt, ext);
+  if (has(C.title) || has(C.ch) || has(C.detail))
+    node.x = { pi: { title: text(C.title), bdate: text(C.bdate), btime: text(C.btime), ch: text(C.ch), detail: text(C.detail) } };
+  if (note) (node.x || (node.x = {})).note = note;
+  parent.c.push(node);
+  if (!z) disk.files++;   // zip の中のファイルは、件数に入れない(zip 自体を1ファイルと数える)
+  if (ext === "zip" && !z) {   // 中身の行がこのあと続くので、入れ物として登録しておく
+    node.c = [];
+    const pp = k === -1 ? parentPath : (k >= ps ? UTF8.decode(b.subarray(ps, k)) : "");
+    disk.dirs.set(pp ? pp + "\\" + name : name, node);
+  }
+  st.count++;
+}
+
+/* バイト列 b から、終わりまで揃っている行を読む。読み終えた位置を返す(残りは次のかたまりと合わせて読む)。
+   last: ファイルの最後のかたまりか */
+function feed(st, b, last) {
+  const n = b.length;
+  let i = 0;
+  if (st.first) {
+    st.first = false;
+    if (n >= 3 && b[0] === 0xEF && b[1] === 0xBB && b[2] === 0xBF) i = 3;   // BOM
+  }
+  while (i < n) {
+    let j = i, nf = 0;
+    for (;;) {
+      let s, e, q = 0;
+      if (j < n && b[j] === B_QUOTE) {
+        s = j + 1;
+        let k = s, ok = false;
+        for (;;) {
+          k = b.indexOf(B_QUOTE, k);
+          if (k < 0) break;
+          if (k + 1 < n) {
+            if (b[k + 1] === B_QUOTE) { q = 2; k += 2; continue; }
+            ok = true;
+          } else if (last) {
+            ok = true;
+          }
+          break;
+        }
+        if (!ok) {
+          if (!last) return i;   // 行の途中でかたまりが切れた。続きを読んでから
+          k = n;                 // 閉じていない「"」で終わっている。最後までを1つのセルにする
+        }
+        if (q === 0) q = 1;
+        e = k;
+        j = Math.min(n, k + 1);
+        while (j < n && b[j] !== B_COMMA && b[j] !== B_LF && b[j] !== B_CR) j++;
+      } else {
+        s = j;
+        while (j < n && b[j] !== B_COMMA && b[j] !== B_LF && b[j] !== B_CR) j++;
+        e = j;
+      }
+      if (nf < MAX_FIELDS) { FS[nf] = s; FE[nf] = e; FQ[nf] = q; }
+      nf++;
+      if (j >= n) {
+        if (!last) return i;
+        break;
+      }
+      if (b[j] === B_COMMA) { j++; continue; }
+      if (b[j] === B_CR) {
+        if (j + 1 >= n && !last) return i;
+        if (j + 1 < n && b[j + 1] === B_LF) j++;
+      }
+      j++;
+      break;
+    }
+    if (!(nf === 1 && FS[0] === FE[0])) {   // 空の行は飛ばす
+      const m = Math.min(nf, MAX_FIELDS);
+      if (st.cols) readRow(st, b, m); else readHeader(st, b, m);
+    }
+    i = j;
+  }
+  return i;
+}
+
+function finishLoad(st) {
+  if (!st.cols) throw new Error("空のファイルです。");
+  for (const d of st.touched) {
     hidePairedCsv(d);
     d.root.s = d.root.c.reduce((a, x) => a + x.s, 0);
+    d.dirs = null;   // 場所の索引は読むときにしか使わないので、メモリを空けるために捨てる
   }
-  return count;
+  return st.count;
+}
+
+/* ファイルを少しずつ読む。progress(読んだバイト数, 全体のバイト数, 件数) で進み具合を知らせる。件数を返す */
+async function loadCsvFile(file, model, progress, chunk = CHUNK_BYTES) {
+  const st = newLoad(model), size = file.size;
+  if (!size) throw new Error("空のファイルです。");
+  let pos = 0, carry = null;
+  while (pos < size) {
+    const piece = new Uint8Array(await file.slice(pos, Math.min(size, pos + chunk)).arrayBuffer());
+    pos += piece.length;
+    let b = piece;
+    if (carry) {
+      b = new Uint8Array(carry.length + piece.length);
+      b.set(carry);
+      b.set(piece, carry.length);
+    }
+    const used = feed(st, b, pos >= size);
+    carry = used < b.length ? b.slice(used) : null;
+    if (progress) progress(pos, size, st.count);
+    await new Promise(r => setTimeout(r, 0));
+  }
+  return finishLoad(st);
+}
+
+/* 表の形のデータ(サンプルなど)を読む。CSVの文にしてから、ファイルと同じ読み方で読む */
+function addRows(model, rows) {
+  const q = v => {
+    v = v === undefined || v === null ? "" : String(v);
+    return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  };
+  const st = newLoad(model);
+  feed(st, new TextEncoder().encode(rows.map(r => r.map(q).join(",")).join("\r\n")), true);
+  return finishLoad(st);
 }
 
 /* 番組情報として動画に取り込み済みのcsv(同じフォルダに、同名で番組情報つきの動画がある)は一覧から外す。
    古い版のソフトで書き出したCSVを開いたときも、ソフトと同じ見え方にするため。 */
 function hidePairedCsv(disk) {
   const stem = n => n.slice(0, n.lastIndexOf(".")).toLowerCase();
-  const drop = new Set();
+  let dropped = 0;
   for (const dir of disk.dirs.values()) {
-    const withInfo = new Set();
-    for (const x of dir.c) if (!x.d && x.pi) withInfo.add(stem(x.n));
-    if (!withInfo.size) continue;
-    const keep = dir.c.filter(x => x.d || x.e !== "csv" || !withInfo.has(stem(x.n)) || (drop.add(x), false));
+    if (!dir.c) continue;
+    let withInfo = null;
+    for (const x of dir.c) if (!x.d && x.x && x.x.pi) (withInfo || (withInfo = new Set())).add(stem(x.n));
+    if (!withInfo) continue;
+    const keep = dir.c.filter(x => x.d || x.e !== "csv" || x.x || !withInfo.has(stem(x.n)) || (dropped++, false));
     if (keep.length !== dir.c.length) dir.c = keep;
   }
-  if (drop.size) {
-    disk.all = disk.all.filter(x => !drop.has(x));
-    disk.files -= drop.size;
-  }
+  disk.files -= dropped;
 }
 
 function nodePath(node) {           // ディスク名を除いた場所
@@ -292,22 +491,72 @@ function nodePath(node) {           // ディスク名を除いた場所
   return parts.reverse().join("\\");
 }
 
-function search(model, disks, words, type) {
-  const ws = words.map(w => w.toLowerCase());
-  const exts = type && type !== "DIR" ? new Set(type.split(" ")) : null;
-  const out = [];
+/* すべての件を順にたどる(フォルダもzipの中も) */
+function* walk(disks) {
   for (const d of disks) {
-    for (const x of d.all) {
-      if (type === "DIR" ? !x.d : exts ? (x.d || !exts.has(x.e)) : false) continue;
-      if (ws.length) {
-        if (x.lc === undefined)
-          x.lc = (x.n + "\n" + (x.note || "") + (x.pi ? "\n" + x.pi.title + "\n" + x.pi.ch + "\n" + x.pi.detail : "")).toLowerCase();
-        let ok = true;
-        for (const w of ws) if (!x.lc.includes(w)) { ok = false; break; }
-        if (!ok) continue;
+    const stack = [d.root];
+    while (stack.length) {
+      const node = stack.pop();
+      for (const x of node.c) {
+        yield x;
+        if (x.c && x.c.length) stack.push(x);
       }
-      out.push(x);
     }
+  }
+}
+
+/* 検索の条件を、1件ずつ確かめる関数にする */
+function makeMatcher(words, type) {
+  const ws = words.map(w => w.toLowerCase());
+  // 大文字・小文字の無い言葉(日本語や数字)は、そのまま探せる(毎回小文字にしなくてよいので速い)
+  const plain = ws.map(w => w === w.toUpperCase());
+  const needLower = plain.some(p => !p);
+  const exts = type && type !== "DIR" ? new Set(type.split(" ")) : null;
+  return x => {
+    if (type === "DIR" ? !x.d : exts ? (x.d || !exts.has(x.e)) : false) return false;
+    if (!ws.length) return true;
+    const ex = x.x, pi = ex && ex.pi;
+    let lower = null;
+    for (let i = 0; i < ws.length; i++) {
+      const w = ws[i];
+      if (plain[i]) {
+        if (x.n.includes(w) || (ex && ((ex.note && ex.note.includes(w))
+            || (pi && (pi.title.includes(w) || pi.ch.includes(w) || pi.detail.includes(w)))))) continue;
+        return false;
+      }
+      if (lower === null && needLower)
+        lower = (x.n + (ex ? "\n" + (ex.note || "") + (pi ? "\n" + pi.title + "\n" + pi.ch + "\n" + pi.detail : "") : "")).toLowerCase();
+      if (!lower.includes(w)) return false;
+    }
+    return true;
+  };
+}
+
+const MAX_RESULTS = 50000;
+
+function search(model, disks, words, type, limit = MAX_RESULTS) {
+  const ok = makeMatcher(words, type), out = [];
+  for (const x of walk(disks)) {
+    if (!ok(x)) continue;
+    if (out.length >= limit) { out.more = true; break; }
+    out.push(x);
+  }
+  return out;
+}
+
+/* 件数が多くても画面が固まらないよう、少しずつ探す。isStale() が true になったら途中でやめる */
+async function searchAsync(disks, words, type, progress, isStale, limit = MAX_RESULTS) {
+  const ok = makeMatcher(words, type), out = [];
+  let n = 0;
+  for (const x of walk(disks)) {
+    if (++n % 200000 === 0) {
+      if (progress) progress(n);
+      await new Promise(r => setTimeout(r, 0));
+      if (isStale && isStale()) return null;
+    }
+    if (!ok(x)) continue;
+    if (out.length >= limit) { out.more = true; break; }
+    out.push(x);
   }
   return out;
 }
@@ -316,7 +565,7 @@ function sortNodes(list, key, desc) {
   const sgn = desc ? -1 : 1;
   const coll = new Intl.Collator("ja", { numeric: true, sensitivity: "base" });
   const val = x => key === "size" ? x.s : key === "mtime" ? x.m
-    : key === "bdate" ? (x.pi ? x.pi.bdate + " " + x.pi.btime : "") : x.n;
+    : key === "bdate" ? (x.x && x.x.pi ? x.x.pi.bdate + " " + x.x.pi.btime : "") : x.n;
   return list.slice().sort((a, b) => {
     if (a.d !== b.d) return a.d ? -1 : 1;                 // フォルダを先に
     const va = val(a), vb = val(b);
@@ -364,19 +613,38 @@ if (typeof document !== "undefined") (function () {
     return e;
   }
 
+  let busy = false, searchToken = 0;
+
+  function explain(e) {
+    if (e && e.name === "NotReadableError")
+      return "ファイルを開けませんでした。Excel などで開いていたら閉じてから、もう一度選んでください。";
+    if (e instanceof RangeError)
+      return "件数が多すぎて、このブラウザのメモリに入りきりませんでした。ディスクごとに書き出したCSVを開いてください。";
+    return e && e.message ? e.message : String(e);
+  }
+
   async function loadFiles(files) {
+    if (busy) return;
+    busy = true;
+    $("pick").disabled = $("addBtn").disabled = $("sample").disabled = true;
     const msgs = [];
+    const t0 = Date.now();
     for (const f of files) {
       try {
         $("msg").textContent = `${f.name} を読み込み中…`;
-        await new Promise(r => setTimeout(r, 30));
-        const n = addRows(model, parseCSV(await f.text()));
+        const n = await loadCsvFile(f, model, (pos, size, count) => {
+          $("msg").textContent = `${f.name} を読み込み中… ${Math.floor(pos * 100 / size)}%`
+            + `　(${fmtSize(pos)} / ${fmtSize(size)}、${count.toLocaleString()} 件)`;
+        });
         msgs.push(`${f.name}: ${n.toLocaleString()} 件`);
       } catch (e) {
-        msgs.push(`${f.name}: 読めませんでした。${e.message}`);
+        msgs.push(`${f.name}: 読めませんでした。${explain(e)}`);
       }
     }
-    $("msg").textContent = msgs.join(" / ");
+    const sec = (Date.now() - t0) / 1000;
+    $("msg").textContent = msgs.join(" / ") + (sec >= 5 ? `　(${Math.round(sec)} 秒)` : "");
+    $("pick").disabled = $("addBtn").disabled = $("sample").disabled = false;
+    busy = false;
     afterLoad();
   }
 
@@ -448,7 +716,9 @@ if (typeof document !== "undefined") (function () {
     for (let i = from; i < to; i++) frag.append(rowOf(view[i]));
     list.append(frag);
     $("count").textContent = view.length
-      ? `${view.length.toLocaleString()} 件` + (to < view.length ? ` (うち ${to.toLocaleString()} 件を表示)` : "")
+      ? (results && results.more ? `${view.length.toLocaleString()} 件以上見つかりました。多すぎるので、先頭の ${view.length.toLocaleString()} 件だけ並べています(言葉を足すと絞れます)。`
+                                 : `${view.length.toLocaleString()} 件`)
+        + (to < view.length ? ` (うち ${to.toLocaleString()} 件を表示)` : "")
       : (results ? "見つかりませんでした。" : "このフォルダは空です(または中身が記録されていません)。");
     $("more").classList.toggle("hide", to >= view.length);
   }
@@ -466,7 +736,7 @@ if (typeof document !== "undefined") (function () {
     if (x.note) body.append(el("div", "memo", "メモ: " + x.note));
     const meta = el("div", "meta");
     meta.append(el("span", "", fmtSize(x.s)));
-    if (x.m) meta.append(el("span", "", x.m));
+    if (x.m) meta.append(el("span", "", fmtTime(x.m)));
     if (x.pi) {
       const when = (x.pi.bdate + " " + x.pi.btime).trim();
       if (when) meta.append(el("span", "chip", "放送 " + when));
@@ -493,16 +763,24 @@ if (typeof document !== "undefined") (function () {
     return row;
   }
 
-  function doSearch() {
+  async function doSearch() {
     const words = $("q").value.trim().split(/\s+/).filter(Boolean);
     const type = TYPES[$("type").value];
     if (!words.length && !type) { clearSearch(); return; }
+    if (!curDisk) return;
     const disks = $("scope").value === "disk" ? [curDisk] : [...model.disks.values()];
-    results = search(model, disks, words, type);
+    const token = ++searchToken;
+    $("count").textContent = "検索しています…";
+    const found = await searchAsync(disks, words, type,
+      n => { if (token === searchToken) $("count").textContent = `検索しています… (${n.toLocaleString()} 件を確認)`; },
+      () => token !== searchToken);
+    if (!found || token !== searchToken) return;
+    results = found;
     render();
   }
 
   function clearSearch() {
+    searchToken++;
     $("q").value = "";
     $("type").selectedIndex = 0;
     results = null;
@@ -511,9 +789,12 @@ if (typeof document !== "undefined") (function () {
 
   $("pick").onclick = $("addBtn").onclick = () => $("file").click();
   $("file").onchange = e => { loadFiles([...e.target.files]); e.target.value = ""; };
-  $("sample").onclick = () => { addRows(model, SAMPLE); $("msg").textContent = "サンプル(架空のデータ)を表示しています。"; afterLoad(); };
+  $("sample").onclick = () => { if (busy) return; addRows(model, SAMPLE); $("msg").textContent = "サンプル(架空のデータ)を表示しています。"; afterLoad(); };
   $("closeBtn").onclick = () => {
-    model = newModel(); curDisk = curNode = results = null;
+    if (busy) return;
+    searchToken++;
+    model = newModel(); curDisk = curNode = results = null; view = [];
+    $("list").textContent = "";
     $("viewPanel").classList.add("hide"); $("browsePanel").classList.add("hide");
     $("drop").classList.remove("hide"); $("msg").textContent = "";
   };
@@ -564,7 +845,8 @@ if (typeof document !== "undefined") (function () {
   });
 })();
 
-if (typeof module !== "undefined") module.exports = { parseCSV, newModel, addRows, search, sortNodes, nodePath, fmtSize, SAMPLE, TYPES };
+if (typeof module !== "undefined") module.exports = { newModel, addRows, loadCsvFile, feed, newLoad, finishLoad, search,
+  searchAsync, sortNodes, nodePath, fmtSize, fmtTime, walk, SAMPLE, TYPES, MAX_RESULTS, CHUNK_BYTES };
 </script>
 </body>
 </html>
