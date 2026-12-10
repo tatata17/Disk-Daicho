@@ -147,77 +147,168 @@ const TYPES = {
   "ディスクイメージ": "iso img bin cue mdf mds nrg vhd vhdx"
 };
 const PAGE = 300;
+const MAX_RESULTS = 50000;
 
-/* ---------- 1件分のデータ ----------
-   数百万件でもブラウザのメモリに収まるよう、持つ項目を絞っている。
-   n 名前 / p 上のフォルダ / f 印(1:フォルダ 2:zipの中) / s サイズ / m 更新日時(1970年からの分。0は不明)
-   e 拡張子 / c 中身(フォルダとzipだけ) / x まれにしか無い情報(番組情報 pi・メモ note) */
-class Item {
-  constructor(n, p, f, s, m, e) {
-    this.n = n; this.p = p; this.f = f; this.s = s; this.m = m; this.e = e; this.c = null; this.x = null;
+/* ---------- 台帳データ ----------
+   2,000万件を超えるCSVでも読めるよう、1件ごとに JavaScript の物を作らず、項目ごとの数の配列
+   (型付き配列。ブラウザの JavaScript のメモリ上限の外に置かれ、片づけの手間もかからない)に詰めて持つ。
+   名前も UTF-8 のバイトのまま詰めておき、画面に出すときだけ文字にする。件の番号は 1 から(0 は「無し」)。 */
+const PB = 20, PS = 1 << PB, PM = PS - 1;     // 数の配列は 100万件ずつに分ける
+const NS = 1 << 26;                            // 名前のバイトは 64MB ずつに分ける
+const F_DIR = 1, F_ZIP = 2, F_BOX = 4, F_EXTRA = 8, F_DROP = 16;
+// 印: フォルダ / zipの中 / 中身を持てるzip / 番組情報・メモあり / 一覧から外した(取り込み済みのcsv)。拡張子の番号は 8 ビット目から
+
+function newCol(T) { return { T, p: [] }; }
+function cget(c, i) {
+  const a = c.p[i >>> PB], j = i & PM;
+  return a !== undefined && j < a.length ? a[j] : 0;
+}
+function cset(c, i, v) {
+  const k = i >>> PB, j = i & PM;
+  let a = c.p[k];
+  if (a === undefined || j >= a.length) {   // 足りなければ大きくする(小さいCSVで大きく取りすぎないよう、少しずつ)
+    const b = new c.T(Math.min(PS, Math.max(1024, a ? a.length * 2 : 0, j + 1)));
+    if (a) b.set(a);
+    a = c.p[k] = b;
   }
-  get d() { return (this.f & 1) !== 0; }
-  get z() { return (this.f & 2) !== 0; }
-  get pi() { return this.x ? this.x.pi || null : null; }
-  get note() { return this.x ? this.x.note || "" : ""; }
-  get disk() { let x = this; while (x.p) x = x.p; return x.dk; }
+  a[j] = v;
 }
 
-function newModel() { return { disks: new Map(), exts: new Map() }; }
+function newModel() {
+  return {
+    n: 0,
+    par: newCol(Int32Array), first: newCol(Int32Array), next: newCol(Int32Array), last: newCol(Int32Array),
+    fl: newCol(Uint32Array), dk: newCol(Uint16Array), size: newCol(Float64Array), mt: newCol(Int32Array),
+    noff: newCol(Uint32Array), nlen: newCol(Uint16Array),
+    names: { pages: [], used: 0 },
+    extra: new Map(),                         // 件の番号 → { pi: 番組情報, note: メモ }
+    exts: [""], extIx: new Map([["", 0]]),    // 拡張子の一覧
+    disks: new Map(), diskList: [null],       // 名前 → ディスク / ディスクの番号 → ディスク
+  };
+}
 
-function getDisk(model, name) {
-  let d = model.disks.get(name);
+function addName(m, src, s, e) {
+  const pool = m.names, len = e - s;
+  let k = Math.floor(pool.used / NS), off = pool.used - k * NS;
+  if (off + len > NS) { k++; off = 0; pool.used = k * NS; }
+  let page = pool.pages[k];
+  if (!page || off + len > page.length) {
+    const b = new Uint8Array(Math.min(NS, Math.max(1 << 16, page ? page.length * 2 : 0, off + len)));
+    if (page) b.set(page.subarray(0, off));
+    page = pool.pages[k] = b;
+  }
+  page.set(src.subarray(s, e), off);
+  const at = pool.used;
+  pool.used += len;
+  if (pool.used > 0xFFFFFFFF) throw new RangeError("名前が多すぎます");
+  return at;
+}
+
+function nameOf(m, i) {
+  const at = cget(m.noff, i), k = Math.floor(at / NS), off = at - k * NS;
+  return UTF8.decode(m.names.pages[k].subarray(off, off + cget(m.nlen, i)));
+}
+
+function newItem(m, parent, flags, size, mt, src, s, e, diskNo) {
+  const i = ++m.n;
+  e = Math.min(e, s + 65535);
+  cset(m.par, i, parent); cset(m.fl, i, flags); cset(m.size, i, size); cset(m.mt, i, mt); cset(m.dk, i, diskNo);
+  cset(m.noff, i, addName(m, src, s, e)); cset(m.nlen, i, e - s);
+  if (parent) {   // 上のフォルダの中身の、最後につなぐ
+    const lst = cget(m.last, parent);
+    if (lst) cset(m.next, lst, i); else cset(m.first, parent, i);
+    cset(m.last, parent, i);
+  }
+  return i;
+}
+
+function setExtra(m, i, key, value) {
+  let x = m.extra.get(i);
+  if (!x) { x = {}; m.extra.set(i, x); cset(m.fl, i, cget(m.fl, i) | F_EXTRA); }
+  x[key] = value;
+}
+
+/* 1件を画面で扱うための入れ物(画面に出すぶんだけ作る) */
+class Node {
+  constructor(md, i) { this.md = md; this.i = i; this._n = null; }
+  get f() { return cget(this.md.fl, this.i); }
+  get n() { return this._n === null ? (this._n = nameOf(this.md, this.i)) : this._n; }
+  get d() { return (this.f & F_DIR) !== 0; }
+  get z() { return (this.f & F_ZIP) !== 0; }
+  get box() { return (this.f & F_BOX) !== 0 && cget(this.md.first, this.i) !== 0; }   // 中身を記録してある zip
+  get s() { return cget(this.md.size, this.i); }
+  get t() { return cget(this.md.mt, this.i); }
+  get e() { return this.md.exts[this.f >>> 8] || ""; }
+  get x() { return (this.f & F_EXTRA) ? this.md.extra.get(this.i) || null : null; }
+  get pi() { const x = this.x; return x && x.pi || null; }
+  get note() { const x = this.x; return x && x.note || ""; }
+  get p() { const pp = cget(this.md.par, this.i); return pp ? new Node(this.md, pp) : null; }
+  get disk() { return this.md.diskList[cget(this.md.dk, this.i)]; }
+  kids() {
+    const m = this.md, out = [];
+    for (let c = cget(m.first, this.i); c; c = cget(m.next, c)) if (!(cget(m.fl, c) & F_DROP)) out.push(new Node(m, c));
+    return out;
+  }
+}
+
+function getDisk(m, name) {
+  let d = m.disks.get(name);
   if (!d) {
-    const root = new Item(name, null, 1, 0, 0, "");
-    root.c = [];
-    d = { name, root, dirs: new Map([["", root]]), files: 0, folders: 0 };
-    root.dk = d;
-    model.disks.set(name, d);
+    const no = m.diskList.length;
+    if (no > 65535) throw new RangeError("ディスクが多すぎます");
+    const b = ENC.encode(name);
+    d = { name, no, root: 0, files: 0, folders: 0, total: 0, dirs: null };
+    d.root = newItem(m, 0, F_DIR, 0, 0, b, 0, b.length, no);
+    d.dirs = new Map([["", d.root]]);
+    m.disks.set(name, d);
+    m.diskList.push(d);
   } else if (!d.dirs) {
-    rebuildDirs(d);   // 読み終えたあとは場所の索引を捨てている。同じディスクのCSVを足すときに作り直す
+    rebuildDirs(m, d);   // 読み終えたあとは場所の索引を捨てている。同じディスクのCSVを足すときに作り直す
   }
   return d;
 }
 
-function rebuildDirs(d) {
+function rebuildDirs(m, d) {
   d.dirs = new Map([["", d.root]]);
   const stack = [[d.root, ""]];
   while (stack.length) {
-    const [node, path] = stack.pop();
-    for (const x of node.c) {
-      if (!x.c) continue;
-      const p = path ? path + "\\" + x.n : x.n;
-      d.dirs.set(p, x);
-      stack.push([x, p]);
+    const [i, path] = stack.pop();
+    let lastKid = 0;
+    for (let c = cget(m.first, i); c; c = cget(m.next, c)) {
+      lastKid = c;
+      if (cget(m.fl, c) & (F_DIR | F_BOX)) {
+        const p = path ? path + "\\" + nameOf(m, c) : nameOf(m, c);
+        d.dirs.set(p, c);
+        stack.push([c, p]);
+      }
     }
+    cset(m.last, i, lastKid);
   }
 }
 
-/* parent の下にあるものが zip の中身かどうか(parent が zip 自身か、zip の中のフォルダ) */
-function inZip(parent) { return !!parent && !!parent.p && (parent.z || !parent.d); }
+/* parent の下にあるものが zip の中身か(parent が zip 自身か、zip の中のフォルダ) */
+function underZip(m, parent) { return (cget(m.fl, parent) & (F_ZIP | F_BOX)) !== 0; }
 
-function getDir(disk, path, name) {
-  let node = disk.dirs.get(path);
-  if (node) return node;
+function getDir(m, d, path) {
+  let i = d.dirs.get(path);
+  if (i !== undefined) return i;
   const k = path.lastIndexOf("\\");
-  const parent = getDir(disk, k < 0 ? "" : path.slice(0, k));
-  node = new Item(name !== undefined ? name : (k < 0 ? path : path.slice(k + 1)), parent,
-                  1 | (inZip(parent) ? 2 : 0), 0, 0, "");
-  node.c = [];
-  parent.c.push(node);
-  disk.dirs.set(path, node);
-  if (!node.z) disk.folders++;   // zip の中のフォルダは、件数に入れない
-  return node;
+  const parent = getDir(m, d, k < 0 ? "" : path.slice(0, k));
+  const b = ENC.encode(k < 0 ? path : path.slice(k + 1)), z = underZip(m, parent);
+  i = newItem(m, parent, F_DIR | (z ? F_ZIP : 0), 0, 0, b, 0, b.length, d.no);
+  d.dirs.set(path, i);
+  if (!z) d.folders++;   // zip の中のフォルダは、件数に入れない
+  return i;
 }
 
 /* ---------- CSVの読み取り ----------
    数GBのCSVでも読めるよう、ファイルを少しずつ読み、文字にする前のバイトのまま区切りを探す。
-   (「,」「"」「改行」「\」は、UTF-8 の日本語の途中には出てこないので、バイトのまま探してよい)
-   セルは必要なものだけを文字にして、ファイル全体を文字列として持たない。 */
+   (「,」「"」「改行」「\」は、UTF-8 の日本語の途中には出てこないので、バイトのまま探してよい) */
 const CHUNK_BYTES = 16 * 1024 * 1024;
 const UTF8 = new TextDecoder("utf-8");
+const ENC = new TextEncoder();
 const B_QUOTE = 0x22, B_COMMA = 0x2C, B_LF = 0x0A, B_CR = 0x0D, B_YEN = 0x5C;
-const KIND_FOLDER = new TextEncoder().encode("フォルダ");
+const KIND_FOLDER = ENC.encode("フォルダ");
 const MAX_FIELDS = 64;
 const FS = new Int32Array(MAX_FIELDS), FE = new Int32Array(MAX_FIELDS), FQ = new Uint8Array(MAX_FIELDS);
 
@@ -270,7 +361,7 @@ function cellIs(b, k, bytes) {
 
 function newLoad(model) {
   return { model, cols: null, first: true, count: 0, touched: new Set(),
-           lastDisk: null, lastDiskName: null, lastParentBytes: null, lastParent: null };
+           lastDisk: null, lastDiskName: null, lastParentBytes: null, lastParent: 0 };
 }
 
 function readHeader(st, b, nf) {
@@ -286,80 +377,70 @@ function readHeader(st, b, nf) {
 }
 
 function readRow(st, b, nf) {
-  const C = st.cols;
+  const C = st.cols, m = st.model;
   if (C.disk >= nf || C.path >= nf) return;
   const has = k => k >= 0 && k < nf && FS[k] < FE[k];
   const text = k => (has(k) ? cellText(b, k) : "");
-  const ps = FS[C.path], pe = FE[C.path];
-  if (ps >= pe) return;
+  if (FS[C.path] >= FE[C.path]) return;
   const diskName = cellText(b, C.disk);
   if (!diskName) return;
-  let disk = st.lastDisk;
+  let d = st.lastDisk;
   if (diskName !== st.lastDiskName) {
-    disk = st.lastDisk = getDisk(st.model, diskName);
+    d = st.lastDisk = getDisk(m, diskName);
     st.lastDiskName = diskName;
     st.lastParentBytes = null;
-    st.touched.add(disk);
+    st.touched.add(d);
   }
-  // パスを「上のフォルダ」と「名前」に分ける(バイトのまま最後の「\」を探す)
-  let parentPath, name, k = pe - 1;
-  if (FQ[C.path] === 2) {   // 名前に「"」が入っている(まれ)。文字にしてから分ける
-    const full = cellText(b, C.path), j = full.lastIndexOf("\\");
-    parentPath = j < 0 ? "" : full.slice(0, j);
-    name = j < 0 ? full : full.slice(j + 1);
-    k = -1;
-  } else {
-    while (k >= ps && b[k] !== B_YEN) k--;
-    name = UTF8.decode(b.subarray(k >= ps ? k + 1 : ps, pe));
+  // パスのバイト。名前に「"」が入っている(まれ)ときは、文字に直してからバイトに戻す
+  let pb = b, s0 = FS[C.path], e0 = FE[C.path];
+  if (FQ[C.path] === 2) { pb = ENC.encode(cellText(b, C.path)); s0 = 0; e0 = pb.length; }
+  let k = e0 - 1;
+  while (k >= s0 && pb[k] !== B_YEN) k--;   // 最後の「\」
+  const ns = k >= s0 ? k + 1 : s0, plen = k >= s0 ? k - s0 : 0;
+  // 上のフォルダ。続く行は同じフォルダのことが多いので、前の行と同じならそのまま使う
+  let parent = 0;
+  const lp = st.lastParentBytes;
+  if (lp && lp.length === plen) {
+    let same = true;
+    for (let i = 0; i < plen; i++) if (lp[i] !== pb[s0 + i]) { same = false; break; }
+    if (same) parent = st.lastParent;
   }
+  if (!parent) {
+    parent = getDir(m, d, plen ? UTF8.decode(pb.subarray(s0, s0 + plen)) : "");
+    st.lastParentBytes = pb.slice(s0, s0 + plen);
+    st.lastParent = parent;
+  }
+  const z = underZip(m, parent);
   const size = has(C.size) ? cellNum(b, C.size) : 0;
   const mt = has(C.time) ? cellTime(b, C.time) : 0;
   const note = text(C.note);
   if (C.kind < nf && cellIs(b, C.kind, KIND_FOLDER)) {
-    const full = FQ[C.path] === 2 ? (parentPath ? parentPath + "\\" + name : name) : UTF8.decode(b.subarray(ps, pe));
-    const node = getDir(disk, full, name);
-    node.s = size;
-    node.m = mt;
-    if (note) (node.x || (node.x = {})).note = note;
+    const full = UTF8.decode(pb.subarray(s0, e0));
+    let i = d.dirs.get(full);
+    if (i === undefined) {
+      i = newItem(m, parent, F_DIR | (z ? F_ZIP : 0), 0, 0, pb, ns, e0, d.no);
+      d.dirs.set(full, i);
+      if (!z) d.folders++;
+    }
+    cset(m.size, i, size);
+    cset(m.mt, i, mt);
+    if (note) setExtra(m, i, "note", note);
     st.count++;
     return;
   }
-  // 上のフォルダを探す。続く行は同じフォルダのことが多いので、前の行と同じならそのまま使う
-  let parent = null;
-  if (k !== -1) {
-    const len = k >= ps ? k - ps : 0, last = st.lastParentBytes;
-    if (last && last.length === len) {
-      let same = true;
-      for (let i = 0; i < len; i++) if (last[i] !== b[ps + i]) { same = false; break; }
-      if (same) parent = st.lastParent;
-    }
-    if (!parent) {
-      parentPath = len ? UTF8.decode(b.subarray(ps, ps + len)) : "";
-      parent = getDir(disk, parentPath);
-      st.lastParentBytes = b.slice(ps, ps + len);
-      st.lastParent = parent;
-    }
-  } else {
-    parent = getDir(disk, parentPath);
-  }
-  let ext = "";
+  let ext = 0;
   if (has(C.ext)) {
-    const raw = cellText(b, C.ext).toLowerCase(), exts = st.model.exts;
-    ext = exts.get(raw);
-    if (ext === undefined) { exts.set(raw, raw); ext = raw; }
+    const raw = cellText(b, C.ext).toLowerCase();
+    ext = m.extIx.get(raw);
+    if (ext === undefined) { ext = m.exts.length; m.exts.push(raw); m.extIx.set(raw, ext); }
   }
-  const z = inZip(parent);
-  const node = new Item(name, parent, z ? 2 : 0, size, mt, ext);
+  const box = !z && m.exts[ext] === "zip";   // 中身の行がこのあと続くので、入れ物として登録しておく
+  const i = newItem(m, parent, (z ? F_ZIP : 0) | (box ? F_BOX : 0) | (ext << 8), size, mt, pb, ns, e0, d.no);
   if (has(C.title) || has(C.ch) || has(C.detail))
-    node.x = { pi: { title: text(C.title), bdate: text(C.bdate), btime: text(C.btime), ch: text(C.ch), detail: text(C.detail) } };
-  if (note) (node.x || (node.x = {})).note = note;
-  parent.c.push(node);
-  if (!z) disk.files++;   // zip の中のファイルは、件数に入れない(zip 自体を1ファイルと数える)
-  if (ext === "zip" && !z) {   // 中身の行がこのあと続くので、入れ物として登録しておく
-    node.c = [];
-    const pp = k === -1 ? parentPath : (k >= ps ? UTF8.decode(b.subarray(ps, k)) : "");
-    disk.dirs.set(pp ? pp + "\\" + name : name, node);
-  }
+    setExtra(m, i, "pi", { title: text(C.title), bdate: text(C.bdate), btime: text(C.btime), ch: text(C.ch), detail: text(C.detail) });
+  if (note) setExtra(m, i, "note", note);
+  if (!z) d.files++;   // zip の中のファイルは、件数に入れない(zip 自体を1ファイルと数える)
+  if (box) d.dirs.set(UTF8.decode(pb.subarray(s0, e0)), i);
   st.count++;
 }
 
@@ -418,21 +499,53 @@ function feed(st, b, last) {
       break;
     }
     if (!(nf === 1 && FS[0] === FE[0])) {   // 空の行は飛ばす
-      const m = Math.min(nf, MAX_FIELDS);
-      if (st.cols) readRow(st, b, m); else readHeader(st, b, m);
+      const mf = Math.min(nf, MAX_FIELDS);
+      if (st.cols) readRow(st, b, mf); else readHeader(st, b, mf);
     }
     i = j;
   }
   return i;
 }
 
+/* 番組情報として動画に取り込み済みのcsv(同じフォルダに、同名で番組情報つきの動画がある)は一覧から外す。
+   古い版のソフトで書き出したCSVを開いたときも、ソフトと同じ見え方にするため。 */
+function hidePairedCsv(m, d) {
+  const csvIx = m.extIx.get("csv");
+  if (csvIx === undefined) return;
+  const stem = n => n.slice(0, n.lastIndexOf(".")).toLowerCase();
+  for (const dir of d.dirs.values()) {
+    let stems = null;
+    for (let c = cget(m.first, dir); c; c = cget(m.next, c)) {
+      const f = cget(m.fl, c);
+      if (!(f & F_DIR) && (f & F_EXTRA)) {
+        const x = m.extra.get(c);
+        if (x && x.pi) (stems || (stems = new Set())).add(stem(nameOf(m, c)));
+      }
+    }
+    if (!stems) continue;
+    for (let c = cget(m.first, dir); c; c = cget(m.next, c)) {
+      const f = cget(m.fl, c);
+      if ((f & (F_DIR | F_EXTRA | F_DROP)) || (f >>> 8) !== csvIx) continue;
+      if (stems.has(stem(nameOf(m, c)))) {
+        cset(m.fl, c, f | F_DROP);
+        if (!(f & F_ZIP)) d.files--;
+      }
+    }
+  }
+}
+
 function finishLoad(st) {
   if (!st.cols) throw new Error("空のファイルです。");
+  const m = st.model;
   for (const d of st.touched) {
-    hidePairedCsv(d);
-    d.root.s = d.root.c.reduce((a, x) => a + x.s, 0);
-    d.dirs = null;   // 場所の索引は読むときにしか使わないので、メモリを空けるために捨てる
+    hidePairedCsv(m, d);
+    let total = 0;
+    for (let c = cget(m.first, d.root); c; c = cget(m.next, c)) if (!(cget(m.fl, c) & F_DROP)) total += cget(m.size, c);
+    d.total = total;
   }
+  // 場所の索引と「最後の中身」は読むときにしか使わないので、メモリを空けるために捨てる
+  for (const d of m.diskList) if (d) d.dirs = null;
+  m.last = newCol(Int32Array);
   return st.count;
 }
 
@@ -465,25 +578,11 @@ function addRows(model, rows) {
     return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
   };
   const st = newLoad(model);
-  feed(st, new TextEncoder().encode(rows.map(r => r.map(q).join(",")).join("\r\n")), true);
+  feed(st, ENC.encode(rows.map(r => r.map(q).join(",")).join("\r\n")), true);
   return finishLoad(st);
 }
 
-/* 番組情報として動画に取り込み済みのcsv(同じフォルダに、同名で番組情報つきの動画がある)は一覧から外す。
-   古い版のソフトで書き出したCSVを開いたときも、ソフトと同じ見え方にするため。 */
-function hidePairedCsv(disk) {
-  const stem = n => n.slice(0, n.lastIndexOf(".")).toLowerCase();
-  let dropped = 0;
-  for (const dir of disk.dirs.values()) {
-    if (!dir.c) continue;
-    let withInfo = null;
-    for (const x of dir.c) if (!x.d && x.x && x.x.pi) (withInfo || (withInfo = new Set())).add(stem(x.n));
-    if (!withInfo) continue;
-    const keep = dir.c.filter(x => x.d || x.e !== "csv" || x.x || !withInfo.has(stem(x.n)) || (dropped++, false));
-    if (keep.length !== dir.c.length) dir.c = keep;
-  }
-  disk.files -= dropped;
-}
+function rootNode(m, d) { return new Node(m, d.root); }
 
 function nodePath(node) {           // ディスク名を除いた場所
   const parts = [];
@@ -491,72 +590,81 @@ function nodePath(node) {           // ディスク名を除いた場所
   return parts.reverse().join("\\");
 }
 
-/* すべての件を順にたどる(フォルダもzipの中も) */
-function* walk(disks) {
-  for (const d of disks) {
-    const stack = [d.root];
-    while (stack.length) {
-      const node = stack.pop();
-      for (const x of node.c) {
-        yield x;
-        if (x.c && x.c.length) stack.push(x);
-      }
-    }
-  }
-}
-
-/* 検索の条件を、1件ずつ確かめる関数にする */
-function makeMatcher(words, type) {
+/* ---------- 検索 ----------
+   名前はバイトのまま探す(UTF-8 は、文字の途中に別の文字が見つかることがないので、バイトで探してよい)。
+   英字だけは大文字・小文字を区別しない。番組情報とメモは、文字で探す。 */
+function makeMatcher(m, disks, words, type) {
   const ws = words.map(w => w.toLowerCase());
-  // 大文字・小文字の無い言葉(日本語や数字)は、そのまま探せる(毎回小文字にしなくてよいので速い)
-  const plain = ws.map(w => w === w.toUpperCase());
-  const needLower = plain.some(p => !p);
-  const exts = type && type !== "DIR" ? new Set(type.split(" ")) : null;
-  return x => {
-    if (type === "DIR" ? !x.d : exts ? (x.d || !exts.has(x.e)) : false) return false;
-    if (!ws.length) return true;
-    const ex = x.x, pi = ex && ex.pi;
-    let lower = null;
-    for (let i = 0; i < ws.length; i++) {
-      const w = ws[i];
-      if (plain[i]) {
-        if (x.n.includes(w) || (ex && ((ex.note && ex.note.includes(w))
-            || (pi && (pi.title.includes(w) || pi.ch.includes(w) || pi.detail.includes(w)))))) continue;
-        return false;
+  const wb = ws.map(w => ENC.encode(w));
+  const plain = ws.map(w => w === w.toUpperCase());   // 大文字・小文字の無い言葉(日本語や数字)
+  const diskOk = new Uint8Array(m.diskList.length);
+  for (const d of disks) diskOk[d.no] = 1;
+  let extOk = null;
+  if (type && type !== "DIR") {
+    const set = new Set(type.split(" "));
+    extOk = new Uint8Array(m.exts.length);
+    m.exts.forEach((e, ix) => { if (set.has(e)) extOk[ix] = 1; });
+  }
+  const pages = m.names.pages;
+  const nameHas = (at, len, w) => {
+    const k = Math.floor(at / NS), a = pages[k], off = at - k * NS, wl = w.length, end = off + len - wl, w0 = w[0];
+    for (let p = off; p <= end; p++) {
+      let c = a[p];
+      if (c >= 65 && c <= 90) c += 32;
+      if (c !== w0) continue;
+      let j = 1;
+      for (; j < wl; j++) {
+        let c2 = a[p + j];
+        if (c2 >= 65 && c2 <= 90) c2 += 32;
+        if (c2 !== w[j]) break;
       }
-      if (lower === null && needLower)
-        lower = (x.n + (ex ? "\n" + (ex.note || "") + (pi ? "\n" + pi.title + "\n" + pi.ch + "\n" + pi.detail : "") : "")).toLowerCase();
-      if (!lower.includes(w)) return false;
+      if (j === wl) return true;
+    }
+    return false;
+  };
+  const extraHas = (x, idx) => {
+    if (!x) return false;
+    const pi = x.pi, w = ws[idx];
+    const fields = [x.note || "", pi ? pi.title : "", pi ? pi.ch : "", pi ? pi.detail : ""];
+    return fields.some(t => t && (plain[idx] ? t.includes(w) : t.toLowerCase().includes(w)));
+  };
+  return i => {
+    const f = cget(m.fl, i);
+    if ((f & F_DROP) || !cget(m.par, i) || !diskOk[cget(m.dk, i)]) return false;
+    if (type === "DIR" ? !(f & F_DIR) : extOk ? ((f & F_DIR) || !extOk[f >>> 8]) : false) return false;
+    if (!ws.length) return true;
+    const at = cget(m.noff, i), len = cget(m.nlen, i);
+    for (let w = 0; w < ws.length; w++) {
+      if (nameHas(at, len, wb[w])) continue;
+      if ((f & F_EXTRA) && extraHas(m.extra.get(i), w)) continue;
+      return false;
     }
     return true;
   };
 }
 
-const MAX_RESULTS = 50000;
-
-function search(model, disks, words, type, limit = MAX_RESULTS) {
-  const ok = makeMatcher(words, type), out = [];
-  for (const x of walk(disks)) {
-    if (!ok(x)) continue;
+function search(m, disks, words, type, limit = MAX_RESULTS) {
+  const ok = makeMatcher(m, disks, words, type), out = [];
+  for (let i = 1; i <= m.n; i++) {
+    if (!ok(i)) continue;
     if (out.length >= limit) { out.more = true; break; }
-    out.push(x);
+    out.push(new Node(m, i));
   }
   return out;
 }
 
 /* 件数が多くても画面が固まらないよう、少しずつ探す。isStale() が true になったら途中でやめる */
-async function searchAsync(disks, words, type, progress, isStale, limit = MAX_RESULTS) {
-  const ok = makeMatcher(words, type), out = [];
-  let n = 0;
-  for (const x of walk(disks)) {
-    if (++n % 200000 === 0) {
-      if (progress) progress(n);
+async function searchAsync(m, disks, words, type, progress, isStale, limit = MAX_RESULTS) {
+  const ok = makeMatcher(m, disks, words, type), out = [];
+  for (let i = 1; i <= m.n; i++) {
+    if (i % 500000 === 0) {
+      if (progress) progress(i, m.n);
       await new Promise(r => setTimeout(r, 0));
       if (isStale && isStale()) return null;
     }
-    if (!ok(x)) continue;
+    if (!ok(i)) continue;
     if (out.length >= limit) { out.more = true; break; }
-    out.push(x);
+    out.push(new Node(m, i));
   }
   return out;
 }
@@ -564,8 +672,8 @@ async function searchAsync(disks, words, type, progress, isStale, limit = MAX_RE
 function sortNodes(list, key, desc) {
   const sgn = desc ? -1 : 1;
   const coll = new Intl.Collator("ja", { numeric: true, sensitivity: "base" });
-  const val = x => key === "size" ? x.s : key === "mtime" ? x.m
-    : key === "bdate" ? (x.x && x.x.pi ? x.x.pi.bdate + " " + x.x.pi.btime : "") : x.n;
+  const val = x => key === "size" ? x.s : key === "mtime" ? x.t
+    : key === "bdate" ? (x.pi ? x.pi.bdate + " " + x.pi.btime : "") : x.n;
   return list.slice().sort((a, b) => {
     if (a.d !== b.d) return a.d ? -1 : 1;                 // フォルダを先に
     const va = val(a), vb = val(b);
@@ -662,11 +770,11 @@ if (typeof document !== "undefined") (function () {
 
   function openDisk(d, node) {
     curDisk = d;
-    curNode = node || d.root;
+    curNode = node || rootNode(model, d);
     results = null;
     $("diskSel").value = d.name;
     $("diskInfo").textContent =
-      `フォルダ ${d.folders.toLocaleString()} / ファイル ${d.files.toLocaleString()} / 合計 ${fmtSize(d.root.s)}`
+      `フォルダ ${d.folders.toLocaleString()} / ファイル ${d.files.toLocaleString()} / 合計 ${fmtSize(d.total)}`
       + (model.disks.size > 1 ? `　(読み込んだディスク ${model.disks.size} 台)` : "");
     render();
   }
@@ -690,14 +798,14 @@ if (typeof document !== "undefined") (function () {
     for (let x = curNode; x; x = x.p) chain.push(x);
     chain.reverse().forEach((x, i) => {
       if (i) box.append(el("span", "sep", "›"));
-      if (x === curNode) box.append(el("span", "cur", x.n));
+      if (x.i === curNode.i) box.append(el("span", "cur", x.n));
       else { const b = el("button", "", x.n); b.onclick = () => goto(x); box.append(b); }
     });
   }
 
   function render() {
     renderCrumbs();
-    view = sortNodes(results || curNode.c, $("sort").value, $("dir").dataset.desc === "1");
+    view = sortNodes(results || curNode.kids(), $("sort").value, $("dir").dataset.desc === "1");
     shown = PAGE;
     $("list").textContent = "";
     appendRows(0);
@@ -724,7 +832,7 @@ if (typeof document !== "undefined") (function () {
   }
 
   function rowOf(x) {
-    const openZip = !x.d && x.c && x.c.length > 0;   // 中身が記録されている zip。フォルダのように開ける
+    const openZip = !x.d && x.box;   // 中身が記録されている zip。フォルダのように開ける
     const row = el("div", "item" + (x.d ? " dir click" : (x.pi || openZip) ? " click" : ""));
     row.append(el("div", "ico", x.d ? "■" : "・"));
     const body = el("div", "body");
@@ -736,7 +844,7 @@ if (typeof document !== "undefined") (function () {
     if (x.note) body.append(el("div", "memo", "メモ: " + x.note));
     const meta = el("div", "meta");
     meta.append(el("span", "", fmtSize(x.s)));
-    if (x.m) meta.append(el("span", "", fmtTime(x.m)));
+    if (x.t) meta.append(el("span", "", fmtTime(x.t)));
     if (x.pi) {
       const when = (x.pi.bdate + " " + x.pi.btime).trim();
       if (when) meta.append(el("span", "chip", "放送 " + when));
@@ -771,8 +879,8 @@ if (typeof document !== "undefined") (function () {
     const disks = $("scope").value === "disk" ? [curDisk] : [...model.disks.values()];
     const token = ++searchToken;
     $("count").textContent = "検索しています…";
-    const found = await searchAsync(disks, words, type,
-      n => { if (token === searchToken) $("count").textContent = `検索しています… (${n.toLocaleString()} 件を確認)`; },
+    const found = await searchAsync(model, disks, words, type,
+      (n, all) => { if (token === searchToken) $("count").textContent = `検索しています… ${Math.floor(n * 100 / all)}%`; },
       () => token !== searchToken);
     if (!found || token !== searchToken) return;
     results = found;
@@ -845,8 +953,8 @@ if (typeof document !== "undefined") (function () {
   });
 })();
 
-if (typeof module !== "undefined") module.exports = { newModel, addRows, loadCsvFile, feed, newLoad, finishLoad, search,
-  searchAsync, sortNodes, nodePath, fmtSize, fmtTime, walk, SAMPLE, TYPES, MAX_RESULTS, CHUNK_BYTES };
+if (typeof module !== "undefined") module.exports = { newModel, addRows, loadCsvFile, search, searchAsync, sortNodes,
+  nodePath, rootNode, fmtSize, fmtTime, Node, SAMPLE, TYPES, MAX_RESULTS };
 </script>
 </body>
 </html>
