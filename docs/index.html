@@ -38,6 +38,7 @@ select,input[type=search]{border:1px solid var(--line);background:var(--panel);b
 .note{color:var(--sub);font-size:12.5px;margin:10px 0 0}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .grow{flex:1 1 180px}
+.lbl{font-weight:600;white-space:nowrap}
 #diskSel{flex:1 1 220px;font-weight:600}
 #diskInfo{color:var(--sub);font-size:12.5px;margin-top:6px}
 #crumbs{display:flex;flex-wrap:wrap;gap:2px;align-items:center;margin:2px 0 8px;font-size:14px}
@@ -100,7 +101,8 @@ footer a{color:var(--accent)}
 
   <div class="panel hide" id="viewPanel">
     <div class="row">
-      <select id="diskSel" aria-label="ディスク"></select>
+      <label for="diskSel" id="diskLbl" class="lbl">ディスクを選ぶ</label>
+      <select id="diskSel" aria-label="ディスクを選ぶ"></select>
       <button id="addBtn">CSVを追加</button>
       <button id="closeBtn">閉じる</button>
     </div>
@@ -762,6 +764,7 @@ if (typeof document !== "undefined") (function () {
     const keep = curDisk && curDisk.name;
     sel.textContent = "";
     for (const d of model.disks.values()) sel.add(new Option(d.name, d.name));
+    $("diskLbl").textContent = `ディスクを選ぶ (${model.disks.size}台)`;
     $("viewPanel").classList.remove("hide");
     $("browsePanel").classList.remove("hide");
     $("drop").classList.add("hide");

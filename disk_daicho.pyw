@@ -37,7 +37,7 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 APP_NAME = "ディスク台帳"
-APP_VERSION = "2026.12.07.3"
+APP_VERSION = "2026.12.11.1"
 VIEWER_URL = "https://tatata17.github.io/Disk-Daicho/"   # 書き出したCSVをブラウザで見るページ
 UPDATE_BASE_URL = "https://raw.githubusercontent.com/tatata17/Disk-Daicho/main/"
 UPDATE_INFO_FILE = "version.json"
@@ -646,6 +646,8 @@ def export_rows(conn, disk_id, disk_name, hide=True, stats=None, allow=None):
 # エクスプローラーの「取り出し」と同じ操作を頼み、取り出せなかったときは、Windows が残す記録
 # (システムのイベントログ、Kernel-PnP の ID 225「…が取り外しを停止しました」)から、止めたソフトを調べる。
 # ここでは調べて知らせるだけで、ほかのソフトを終了させることはしない。
+EJECT_RETRIES = 3          # 待てば空きそうな相手(ウイルス対策・Windows自身)のとき、やり直す回数
+EJECT_RETRY_WAIT = 6       # やり直す前に待つ秒数
 EJECT_WAIT_SEC = 8   # 取り出しを頼んでから、ドライブが消えるのを待つ長さ
 
 
@@ -713,10 +715,25 @@ def parse_removal_events(xml_text):
     return out
 
 
+# ウイルス対策ソフトの部品。ディスクを検査している間は取り出せない。終了させてはいけない相手
+ANTIVIRUS_NAMES = {"coreserviceshell.exe": "ウイルスバスター(トレンドマイクロ)", "msmpeng.exe": "Windows セキュリティ(Defender)",
+                   "avp.exe": "カスペルスキー", "ekrn.exe": "ESET", "mcshield.exe": "マカフィー"}
+
+
+def blocker_waitable(name, pid):
+    """止めている相手が、待てば空きそうなもの(ウイルス対策の検査、Windows 自身)か"""
+    low = (ntpath.basename(name) or name).lower()
+    return low in ANTIVIRUS_NAMES or low in ("system", "ntoskrnl.exe") or pid == 4
+
+
 def describe_blocker(name, pid, own_pid=None):
     """止めているソフトを、人に分かる1行にする"""
     base = ntpath.basename(name) or name
     low = base.lower()
+    if low in ANTIVIRUS_NAMES:
+        return (f"{base}" + (f"  (プロセス番号 {pid})" if pid is not None else "")
+                + f"\n　→ ウイルス対策ソフト({ANTIVIRUS_NAMES[low]})です。このディスクを検査している間は取り出せません。"
+                "\n　　 検査が終わるまで数分待ってから、もう一度お試しください(このソフトは終了させないでください)。")
     text = f"{base}" + (f"  (プロセス番号 {pid})" if pid is not None else "")
     if own_pid is not None and pid == own_pid:
         return text + "\n　→ このソフト(ディスク台帳)自身です。少し待ってから、もう一度お試しください。"
@@ -878,7 +895,28 @@ NATIVE_EJECT = {"pnp": native_pnp_eject, "media": native_media_eject}
 
 
 def eject_drive(root, run=run_powershell, exists=os.path.isdir, sleep=time.sleep, clock=time.time,
-                native=None, own_pid=None):
+                native=None, own_pid=None, note=None):
+    """
+    ドライブを取り出す(結果の形は _eject_once と同じ。"retries" にやり直した回数が入る)。
+    止めた相手が、待てば空きそうなもの(ウイルス対策の検査・Windows 自身)だけのときは、少し待って
+    EJECT_RETRIES 回までやり直す。note(文) で途中経過を知らせる。
+    """
+    res = _eject_once(root, run, exists, sleep, clock, native, own_pid)
+    tries = 0
+    while (not res.get("ok") and not res.get("error") and res.get("blockers") and tries < EJECT_RETRIES
+           and all(blocker_waitable(n, p) for n, p in res["blockers"])):
+        tries += 1
+        if note:
+            note(f"ウイルス対策の検査などが終わるのを待って、やり直しています… ({tries}/{EJECT_RETRIES} 回目)")
+        sleep(EJECT_RETRY_WAIT)
+        again = _eject_once(root, run, exists, sleep, clock, native, own_pid)
+        again["log"] = res["log"] + [f"--- やり直し {tries} 回目 ---"] + again["log"]
+        res = again
+    res["retries"] = tries
+    return res
+
+
+def _eject_once(root, run, exists, sleep, clock, native, own_pid):
     """
     ドライブを取り出す。結果を辞書で返す:
       {"ok": True, "log": […]}                      取り出せた(ドライブが見えなくなった)
@@ -2249,12 +2287,19 @@ class App(tk.Tk):
         for b in self.banner_buttons + self.eject_buttons:
             b.configure(state="disabled")
         self.btn_rec.configure(state="disabled")
-        self.var_status.set(f"「{name}」({drive}) を取り出しています… (20秒ほどかかることがあります)")
+        self.var_status.set(f"「{name}」({drive}) を取り出しています… (使われているときは、やり直すので1分ほどかかることがあります)")
         result = queue.Queue()
         own = os.getpid()
-        threading.Thread(target=lambda: result.put(eject_drive(path, own_pid=own)), daemon=True).start()
+        notes = queue.Queue()
+        threading.Thread(target=lambda: result.put(eject_drive(path, own_pid=own, note=notes.put)),
+                         daemon=True).start()
 
         def poll():
+            try:
+                while True:   # やり直しの途中経過
+                    self.var_status.set(f"「{name}」({drive}): " + notes.get_nowait())
+            except queue.Empty:
+                pass
             try:
                 res = result.get_nowait()
             except queue.Empty:
@@ -2279,6 +2324,8 @@ class App(tk.Tk):
             known = {p for _n, p in blockers if p}
             suspects = [x for x in (res.get("suspects") or []) if x[1] not in known or not x[1]]
             text = f"「{name}」({drive}) を取り出せませんでした。\n"
+            if res.get("retries"):
+                text += f"(少し待って {res['retries']} 回やり直しましたが、まだ使われています)\n"
             if blockers:
                 text += ("\n【Windows の記録にあった、取り出しを止めたソフト】\n"
                          + "\n".join("・" + describe_blocker(n, p, os.getpid()) for n, p in blockers) + "\n")

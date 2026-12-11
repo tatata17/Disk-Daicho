@@ -708,6 +708,29 @@ def test_eject():
     r = app.eject_drive("G:\\", **kw)
     check("CD・DVDが使用中なら無理に出さず、心当たりを返す", (r["ok"], len(r["suspects"]), len(ran(st, "InvokeVerb"))), (False, 4, 0))
 
+    # 待てば空きそうな相手(ウイルス対策・Windows自身)のときは、やり直す
+    av = EVENT_225 % (4504, "\\Device\\HarddiskVolume3\\Program Files\\AV\\coreServiceShell.exe") + EVENT_225 % (4, "System")
+    check("ウイルス対策とWindows自身は「待てば空く」", [app.blocker_waitable("C:\\x\\coreServiceShell.exe", 4504),
+          app.blocker_waitable("System", 4), app.blocker_waitable("C:\\x\\player.exe", 1234)], [True, True, False])
+    check("ウイルス対策の説明", "ウイルスバスター" in app.describe_blocker("coreServiceShell.exe", 4504)
+          and "終了させないで" in app.describe_blocker("coreServiceShell.exe", 4504), True)
+    notes = []
+    st, kw = fake(present_after=True, events=av)
+    r = app.eject_drive("G:\\", note=notes.append, **kw)
+    check("空かなければ、決めた回数だけやり直して知らせる",
+          (r["ok"], r["retries"], len(ran(st, "InvokeVerb")), len(notes), len(r["blockers"])),
+          (False, app.EJECT_RETRIES, app.EJECT_RETRIES + 1, app.EJECT_RETRIES, 2))
+    check("やり直しの記録が残る", sum("やり直し" in x for x in r["log"]), app.EJECT_RETRIES)
+    st, kw = fake(present_after=True, events=av)
+    kw["exists"] = lambda path: len(ran(st, "InvokeVerb")) < 2   # 2回目の取り出しで外れる
+    r = app.eject_drive("G:\\", **kw)
+    check("やり直しで取り出せたら成功", (r["ok"], r["retries"], len(ran(st, "InvokeVerb"))), (True, 1, 2))
+    st, kw = fake(present_after=True, events=one + av)
+    r = app.eject_drive("G:\\", **kw)
+    check("ふつうのソフトが混じっていたら、やり直さずにすぐ知らせる", (r["retries"], len(ran(st, "InvokeVerb"))), (0, 1))
+    st, kw = fake(present_after=True)
+    check("相手が分からないときも、やり直さない", app.eject_drive("G:\\", **kw)["retries"], 0)
+
     # PowerShell への渡し方
     seen = {}
 
